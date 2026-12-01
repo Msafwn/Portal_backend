@@ -498,6 +498,14 @@ export const createJob = asyncHandler(async (req, res) => {
     req.user.name ||
     'Hiring Enterprise';
   const finalJobType = jobType || employmentType || roleTarget || 'Full-Time';
+  const normalizedWorkMode =
+    typeof workMode === 'string' && workMode.toLowerCase().replace(/[-\s]/g, '') === 'onsite'
+      ? 'On-site'
+      : typeof workMode === 'string' && workMode.toLowerCase() === 'remote'
+      ? 'Remote'
+      : typeof workMode === 'string' && workMode.toLowerCase() === 'hybrid'
+      ? 'Hybrid'
+      : 'On-site';
   const finalDescription = (
     description ||
     overview ||
@@ -514,7 +522,7 @@ export const createJob = asyncHandler(async (req, res) => {
     category: category.trim(),
     jobType: finalJobType,
     location: location.trim(),
-    workMode,
+    workMode: normalizedWorkMode,
     requiredSkills: formattedSkills,
     experienceRequired: Number(experienceRequired) || 0,
     educationRequirement: (qualifications || educationRequirement).trim(),

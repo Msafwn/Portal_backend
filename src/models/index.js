@@ -6,7 +6,6 @@ import SavedJob from './SavedJob.js';
 import Notification from './Notification.js';
 import InterviewSession from './InterviewSession.js';
 import ChatSession from './ChatSession.js';
-import AiSetting from './AiSetting.js';
 import AuditLog from './AuditLog.js';
 import SecurityAlert from './SecurityAlert.js';
 import LoginHistory from './LoginHistory.js';
@@ -20,7 +19,6 @@ export {
   Notification,
   InterviewSession,
   ChatSession,
-  AiSetting,
   AuditLog,
   SecurityAlert,
   LoginHistory,
@@ -35,7 +33,6 @@ export default {
   Notification,
   InterviewSession,
   ChatSession,
-  AiSetting,
   AuditLog,
   SecurityAlert,
   LoginHistory,

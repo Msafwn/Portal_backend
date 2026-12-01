@@ -174,7 +174,7 @@ const userSchema = new mongoose.Schema(
       tagline: { type: String, trim: true },
       logo: { type: String, trim: true },
       logoInitials: { type: String, trim: true },
-      totalSeatsQuota: { type: Number, default: 12 },
+      totalSeatsQuota: { type: Number, default: 0 },
       filledSeatsCount: { type: Number, default: 0 },
       ntnNumber: { type: String, trim: true, default: '' },
       secpRegNumber: { type: String, trim: true, default: '' },

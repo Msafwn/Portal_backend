@@ -2,7 +2,6 @@ import User from '../models/User.js';
 import Application from '../models/Application.js';
 import Job from '../models/Job.js';
 import Skill from '../models/Skill.js';
-import AiSetting from '../models/AiSetting.js';
 import AuditLog from '../models/AuditLog.js';
 import SecurityAlert from '../models/SecurityAlert.js';
 import LoginHistory from '../models/LoginHistory.js';
@@ -625,10 +624,13 @@ const getRoleLabel = (role = '') => {
 export const getAllUsersAdmin = asyncHandler(async (req, res) => {
   const { search, role, status, department, page = 1, limit = 50 } = req.query;
 
-  const query = {};
+  const query = { role: { $nin: ['admin', 'super_admin'] } };
 
   if (role && role !== 'all' && role !== 'ALL') {
-    query.role = role.toLowerCase();
+    const requestedRole = role.toLowerCase();
+    if (requestedRole !== 'admin' && requestedRole !== 'super_admin') {
+      query.role = requestedRole;
+    }
   }
   if (status && status !== 'all' && status !== 'ALL') {
     query.status = status.toLowerCase();
@@ -1623,22 +1625,34 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
   ];
   const disciplineSeries = disciplineLabels.map((lbl) => discMap[lbl] || 1);
 
+  const appMatchAgg = await Application.aggregate([
+    {
+      $group: {
+        _id: null,
+        avgScore: { $avg: '$aiMatchScore' },
+      },
+    },
+  ]);
+  const realAvgMatchScore = appMatchAgg?.[0]?.avgScore
+    ? Number(appMatchAgg[0].avgScore.toFixed(1))
+    : 0;
+
   const latencyMs = Math.max(12, Date.now() - startTime);
 
   const kpis = {
-    totalCandidates: totalCandidates || 14,
-    studentsCount: studentsCount || 6,
-    graduatesCount: graduatesCount || 5,
-    professionalsCount: professionalsCount || 3,
-    totalEmployers: totalEmployers || 5,
-    verifiedEmployersCount: verifiedEmployersCount || 4,
-    pendingEmployersCount: pendingEmployersCount || 1,
-    totalJobs: totalJobs || 9,
-    activeJobsCount: activeJobsCount || 8,
-    flaggedJobsCount: flaggedJobsCount || 0,
-    closedJobsCount: closedJobsCount || 1,
-    totalAiMatches: totalApplications * 12 + 140,
-    avgMatchScore: 86.4,
+    totalCandidates,
+    studentsCount,
+    graduatesCount,
+    professionalsCount,
+    totalEmployers,
+    verifiedEmployersCount,
+    pendingEmployersCount,
+    totalJobs,
+    activeJobsCount,
+    flaggedJobsCount,
+    closedJobsCount,
+    totalAiMatches: totalApplications,
+    avgMatchScore: realAvgMatchScore,
     systemUptime: '99.98%',
     apiLatencyMs: latencyMs,
   };
@@ -1830,165 +1844,6 @@ const DEFAULT_SKILLS_SEED = [
     demandLevel: 'High',
   },
 ];
-
-/**
- * @route   GET /api/users/admin/ai-settings
- * @desc    Fetch current AI matching algorithm formulation weights and skills taxonomy
- * @access  Private (Admin / Super Admin)
- */
-export const getAdminAiSettings = asyncHandler(async (req, res) => {
-  let settings = await AiSetting.findOne();
-  if (!settings) {
-    settings = await AiSetting.create({
-      skillWeight: 50,
-      experienceWeight: 30,
-      educationWeight: 20,
-      minMatchThreshold: 45,
-      vectorEmbeddingModel: 'all-MiniLM-L6-v2 (384-dimensional dense vectors)',
-      similarityMetric: 'Normalized Cosine Similarity + TF-IDF Keyword Hybrid',
-      calibrationVersion: 'v2.4-Production-Arid-FYP',
-      activePresetName: 'Official FYP Proposal Standard (50 / 30 / 20)',
-      lastCalibrated: 'Apr 05, 2026 • 22:30 PKT',
-    });
-  }
-
-  // Ensure skills exist in DB
-  const skillsCount = await Skill.countDocuments();
-  if (skillsCount === 0) {
-    try {
-      await Skill.insertMany(DEFAULT_SKILLS_SEED, { ordered: false });
-    } catch {
-      // ignore duplicate key errors on seed
-    }
-  }
-
-  const rawSkills = await Skill.find().sort({ popularity: -1, createdAt: -1 });
-  const skillsTaxonomy = rawSkills.map((s) => ({
-    id: s._id.toString(),
-    _id: s._id,
-    name: s.name,
-    category: s.category,
-    aliases: s.aliases || [],
-    popularity: s.popularity || 85,
-    weightMultiplier: s.weightMultiplier || 1.0,
-    demandLevel: s.demandLevel || 'High',
-  }));
-
-  return res.status(200).json(
-    new ApiResponse(
-      200,
-      {
-        aiSettings: {
-          skillWeight: settings.skillWeight,
-          experienceWeight: settings.experienceWeight,
-          educationWeight: settings.educationWeight,
-          minMatchThreshold: settings.minMatchThreshold,
-          vectorEmbeddingModel: settings.vectorEmbeddingModel,
-          similarityMetric: settings.similarityMetric,
-          calibrationVersion: settings.calibrationVersion,
-          activePresetName: settings.activePresetName,
-          lastCalibrated: settings.lastCalibrated,
-        },
-        skillsTaxonomy,
-        skillsCount: skillsTaxonomy.length,
-      },
-      'AI algorithm configuration and skills taxonomy retrieved successfully'
-    )
-  );
-});
-
-/**
- * @route   PUT /api/users/admin/ai-settings
- * @desc    Update AI Matching Algorithm weights & threshold (Calibration)
- * @access  Private (Admin / Super Admin)
- */
-export const updateAdminAiSettings = asyncHandler(async (req, res) => {
-  const {
-    skillWeight,
-    experienceWeight,
-    educationWeight,
-    minMatchThreshold,
-    activePresetName,
-    calibrationVersion,
-  } = req.body;
-
-  const sW = Number(skillWeight);
-  const exW = Number(experienceWeight);
-  const edW = Number(educationWeight);
-
-  if (isNaN(sW) || isNaN(exW) || isNaN(edW)) {
-    throw new ApiError(400, 'Weights must be valid numerical percentages');
-  }
-
-  const total = sW + exW + edW;
-  if (total !== 100) {
-    throw new ApiError(
-      400,
-      `Weights sum must equal exactly 100%. Current sum: ${total}%`
-    );
-  }
-
-  const updateDoc = {
-    skillWeight: sW,
-    experienceWeight: exW,
-    educationWeight: edW,
-    lastCalibrated: `Live Calibration (${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} • ${new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })})`,
-  };
-
-  if (minMatchThreshold !== undefined && !isNaN(Number(minMatchThreshold))) {
-    updateDoc.minMatchThreshold = Number(minMatchThreshold);
-  }
-  if (activePresetName) updateDoc.activePresetName = activePresetName;
-  if (calibrationVersion) updateDoc.calibrationVersion = calibrationVersion;
-
-  const updatedSettings = await AiSetting.findOneAndUpdate(
-    {},
-    { $set: updateDoc },
-    { new: true, upsert: true }
-  );
-
-  return res
-    .status(200)
-    .json(
-      new ApiResponse(
-        200,
-        updatedSettings,
-        'AI Algorithm weights updated and re-calibrated successfully'
-      )
-    );
-});
-
-/**
- * @route   POST /api/users/admin/ai-settings/reset
- * @desc    Reset AI Matching weights to official FYP Proposal Standard (50 / 30 / 20)
- * @access  Private (Admin / Super Admin)
- */
-export const resetAdminAiSettings = asyncHandler(async (req, res) => {
-  const resetDoc = {
-    skillWeight: 50,
-    experienceWeight: 30,
-    educationWeight: 20,
-    minMatchThreshold: 45,
-    activePresetName: 'Official FYP Proposal Standard (50 / 30 / 20)',
-    lastCalibrated: `Reset Baseline (${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })})`,
-  };
-
-  const defaultSettings = await AiSetting.findOneAndUpdate(
-    {},
-    { $set: resetDoc },
-    { new: true, upsert: true }
-  );
-
-  return res
-    .status(200)
-    .json(
-      new ApiResponse(
-        200,
-        defaultSettings,
-        'Algorithm weights restored to official FYP Proposal Standard (50 / 30 / 20)'
-      )
-    );
-});
 
 /**
  * @route   GET /api/users/admin/skills

@@ -331,7 +331,7 @@ export const sendChatMessage = asyncHandler(async (req, res) => {
   session.messages.push(userMsg);
 
   // Fetch candidate profile & active open jobs for intelligent context
-  const [candidate, openJobs] = await Promise.all([
+  const [candidate, allOpenJobs] = await Promise.all([
     User.findById(req.user._id).select(
       'name role department skills experience education headline bio'
     ),
@@ -339,26 +339,96 @@ export const sendChatMessage = asyncHandler(async (req, res) => {
       .select(
         'title company department location workMode jobType salaryRange requiredSkills'
       )
-      .limit(6),
+      .limit(50),
   ]);
 
-  // Generate AI Response
-  const aiOutput = await generateAiCareerAdvice(
+  const userRole = (candidate?.role || req.user?.role || '').toLowerCase();
+  const userDept = (candidate?.department || '').toLowerCase();
+
+  const matchesRole = (job) => {
+    const jType = (job?.jobType || '').toLowerCase();
+    if (userRole === 'student') {
+      return jType.includes('intern') || jType.includes('part') || jType.includes('scholar');
+    }
+    if (userRole === 'fresh_graduate') {
+      return jType.includes('entry') || jType.includes('train') || jType.includes('full');
+    }
+    if (userRole === 'experienced' || userRole === 'professional') {
+      return jType.includes('mid') || jType.includes('senior') || jType.includes('exp') || jType.includes('contract');
+    }
+    return true;
+  };
+
+  const roleFilteredJobs = allOpenJobs
+    .filter(matchesRole)
+    .sort((a, b) => {
+      const aDeptMatch = userDept && (a.department || '').toLowerCase().includes(userDept) ? 1 : 0;
+      const bDeptMatch = userDept && (b.department || '').toLowerCase().includes(userDept) ? 1 : 0;
+      return bDeptMatch - aDeptMatch;
+    })
+    .slice(0, 6);
+
+  // Generate AI Response (Try Python FastAPI + Groq LLM first, fallback to rule-based engine)
+  const fallbackOutput = await generateAiCareerAdvice(
     trimmed,
     candidate || req.user,
-    openJobs
+    roleFilteredJobs
   );
+
+  let aiText = fallbackOutput.text;
+  let aiSource = fallbackOutput.source;
+
+  try {
+    const PYTHON_AI_URL = process.env.PYTHON_AI_URL || 'http://127.0.0.1:8000';
+    const pyRes = await fetch(`${PYTHON_AI_URL}/api/copilot/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: session.sessionId,
+        message: trimmed,
+        role: candidate?.role || 'candidate',
+        profile: {
+          name: candidate?.name || req.user?.name || 'Candidate',
+          role: candidate?.role || 'candidate',
+          department: candidate?.department || 'General',
+          skills: (candidate?.skills || []).map((s) =>
+            typeof s === 'string' ? s : s?.name || ''
+          ),
+        },
+        history: session.messages.slice(-8).map((m) => ({
+          sender: m.sender,
+          text: m.text,
+        })),
+        jobs: roleFilteredJobs.map((j) => ({
+          title: j.title,
+          company: j.company,
+          department: j.department,
+          jobType: j.jobType,
+        })),
+      }),
+    });
+
+    if (pyRes.ok) {
+      const pyData = await pyRes.json();
+      if (pyData?.text || pyData?.reply || pyData?.output) {
+        aiText = pyData.text || pyData.reply || pyData.output;
+        aiSource = pyData.source || 'smart_career_fastapi';
+      }
+    }
+  } catch (pyErr) {
+    console.warn('Python AI chat fallback:', pyErr.message);
+  }
 
   const aiMsg = {
     id: `msg-ai-${Date.now()}`,
     sender: 'ai',
-    text: aiOutput.text,
+    text: aiText,
     timestamp: new Date().toLocaleTimeString([], {
       hour: '2-digit',
       minute: '2-digit',
     }),
-    attachments: aiOutput.attachments,
-    source: aiOutput.source,
+    attachments: fallbackOutput.attachments,
+    source: aiSource,
   };
   session.messages.push(aiMsg);
 

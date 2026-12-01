@@ -7,6 +7,7 @@ import InterviewSession from '../models/InterviewSession.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { ApiError } from '../utils/ApiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import { calculate503020Match } from './jobController.js';
 
 /**
  * Calculate Comprehensive Candidate Profile Completion & ATS Metrics
@@ -238,6 +239,98 @@ export const generateAtsAnalysis = (user) => {
 };
 
 const PYTHON_AI_URL = process.env.PYTHON_AI_URL || 'http://127.0.0.1:8000';
+
+/**
+ * Scan an actual uploaded PDF/DOCX resume file via Python NLP (/api/evaluate-resume-file)
+ */
+export const callPythonAiResumeFileScan = async (user, filePath, originalFilename = 'resume.pdf') => {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) {
+      return null;
+    }
+
+    // Build a department-appropriate target job description from MongoDB or user department
+    let targetJobDescription = '';
+    try {
+      const dept = (user.department || '').trim();
+      const matchingJob = dept
+        ? await Job.findOne({ status: 'Open', department: new RegExp(dept.split('&')[0].trim(), 'i') }).lean()
+        : await Job.findOne({ status: 'Open' }).lean();
+      if (matchingJob) {
+        const reqSkills = (matchingJob.requiredSkills || []).join(', ');
+        targetJobDescription = `${matchingJob.title} in ${matchingJob.department}. Required skills: ${reqSkills}. ${matchingJob.description || ''}`.trim();
+      }
+    } catch {
+      // ignore job lookup errors
+    }
+
+    if (!targetJobDescription) {
+      const deptLower = (user.department || '').toLowerCase();
+      if (deptLower.includes('med') || deptLower.includes('health') || deptLower.includes('pharm')) {
+        targetJobDescription = 'Medical Officer / Clinical Pharmacist with expertise in Patient Care, Clinical Diagnosis, Pharmacology, EMR, and Infection Control.';
+      } else if (deptLower.includes('eng') || deptLower.includes('civil') || deptLower.includes('mech') || deptLower.includes('elect')) {
+        targetJobDescription = 'Site / Design Engineer with expertise in AutoCAD, Structural Analysis, SolidWorks, MATLAB, Safety Standards, and Project Management.';
+      } else if (deptLower.includes('biz') || deptLower.includes('business') || deptLower.includes('fin') || deptLower.includes('account')) {
+        targetJobDescription = 'Financial & Business Analyst with expertise in Financial Modeling, Excel, Power BI, Accounting, Forecasting, and Auditing.';
+      } else {
+        targetJobDescription = 'Software Engineer with expertise in React, Node.js, Python, SQL, MongoDB, REST APIs, and Git.';
+      }
+    }
+
+    const fileBuffer = fs.readFileSync(filePath);
+    const form = new FormData();
+    form.append('file', new Blob([fileBuffer]), originalFilename || path.basename(filePath));
+    form.append('candidate_name', user.name || 'Candidate');
+    form.append('job_description', targetJobDescription);
+
+    const pyRes = await fetch(`${PYTHON_AI_URL}/api/evaluate-resume-file`, {
+      method: 'POST',
+      body: form,
+    });
+
+    if (!pyRes.ok) {
+      return null;
+    }
+
+    const pyJson = await pyRes.json();
+    const ev = pyJson?.data;
+    if (!ev || typeof ev.overall_ats_score !== 'number') {
+      return null;
+    }
+
+    const overallScore = Math.round(ev.overall_ats_score);
+    const readinessBadge =
+      overallScore >= 85
+        ? 'High ATS Readiness'
+        : overallScore >= 70
+        ? 'Moderate ATS Readiness'
+        : 'Needs Optimization';
+
+    const recommendation =
+      ev.ai_feedback?.actionable_tips?.[0] ||
+      ev.ai_feedback?.summary ||
+      'Keep tailoring your resume with quantifiable achievements and domain keywords.';
+
+    const atsAnalysis = {
+      overallScore,
+      readinessBadge,
+      sections: Array.isArray(ev.sections_analysis) ? ev.sections_analysis : [],
+      recommendation,
+      extractedSkills: Array.isArray(ev.extracted_skills) ? ev.extracted_skills : [],
+      quickMetrics: {
+        skillsCount: ev.skills_count || (ev.extracted_skills || []).length,
+        matchPercentage: ev.mathematical_match?.match_percentage || 0,
+        sourceType: ev.source_type || 'PDF',
+        nerEngine: ev.custom_nlp?.engine || 'spaCy + Gazetteer',
+      },
+    };
+
+    return { atsAnalysis, extractedSkills: atsAnalysis.extractedSkills, raw: ev };
+  } catch (err) {
+    console.warn('Python resume file scan failed, using profile evaluation fallback:', err.message);
+    return null;
+  }
+};
 
 /**
  * Call Python AI FastAPI Microservice for NLP, TF-IDF vectorization, and ATS scoring
@@ -969,9 +1062,26 @@ export const uploadResumeFile = asyncHandler(async (req, res) => {
   user.resumeFileSize = fileSize;
   user.resumeUploadedAt = new Date();
 
+  // Scan the uploaded PDF/DOCX file via Python NLP (PyMuPDF + spaCy NER + TF-IDF)
+  const fileScanResult = await callPythonAiResumeFileScan(user, req.file.path, fileName);
+  const extractedSkills = fileScanResult?.extractedSkills || [];
+
+  if (extractedSkills.length > 0) {
+    const existingKeys = new Set(
+      (user.skills || []).map((s) => (typeof s === 'string' ? s : s?.name || '').trim().toLowerCase())
+    );
+    extractedSkills.forEach((sk) => {
+      const clean = String(sk || '').trim();
+      if (clean && !existingKeys.has(clean.toLowerCase())) {
+        existingKeys.add(clean.toLowerCase());
+        user.skills.push({ name: clean, proficiency: 'Intermediate' });
+      }
+    });
+  }
+
   await user.save();
 
-  const { atsAnalysis } = await callPythonAiCandidateEvaluation(user);
+  const { atsAnalysis } = fileScanResult || (await callPythonAiCandidateEvaluation(user));
 
     return res.status(200).json(
       new ApiResponse(
@@ -982,8 +1092,10 @@ export const uploadResumeFile = asyncHandler(async (req, res) => {
           resumeFileSize: fileSize,
           resumeUploadedAt: user.resumeUploadedAt,
           atsAnalysis,
+          extractedSkills,
+          updatedSkills: user.skills,
         },
-        'Resume file uploaded and indexed by ATS scoring engine'
+        'Resume file uploaded and scanned by Python NLP ATS engine'
       )
     );
   });
@@ -1100,7 +1212,19 @@ export const getResumeAnalysis = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user.id);
   if (!user) throw new ApiError(404, 'Candidate not found');
 
-  const { atsAnalysis } = await callPythonAiCandidateEvaluation(user);
+  let atsAnalysis = null;
+  if (user.resumeUrl && user.resumeUrl.startsWith('/uploads/')) {
+    const diskPath = path.join(process.cwd(), user.resumeUrl.replace(/^\//, ''));
+    const fileScan = await callPythonAiResumeFileScan(user, diskPath, user.resumeFileName || 'resume.pdf');
+    if (fileScan?.atsAnalysis) {
+      atsAnalysis = fileScan.atsAnalysis;
+    }
+  }
+
+  if (!atsAnalysis) {
+    const profileEval = await callPythonAiCandidateEvaluation(user);
+    atsAnalysis = profileEval.atsAnalysis;
+  }
 
   return res
     .status(200)
@@ -1114,55 +1238,64 @@ export const getResumeAnalysis = asyncHandler(async (req, res) => {
 });
 
 export const getMultiDeptBenchmark = asyncHandler(async (req, res) => {
-  try {
-    const response = await fetch(`${PYTHON_AI_URL}/api/benchmark-departments`);
-    if (response.ok) {
-      const data = await response.json();
-      return res.status(200).json(
-        new ApiResponse(200, data, 'Multi-department benchmark retrieved successfully')
-      );
-    }
-  } catch (err) {
-    console.warn('⚠️ Python AI benchmark unreachable:', err.message);
+  const user = await User.findById(req.user.id || req.user._id).lean();
+  if (!user) {
+    throw new ApiError(404, 'Candidate not found');
   }
+
+  const openJobs = await Job.find({ status: 'Open' }).lean();
+  if (!openJobs || openJobs.length === 0) {
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          benchmark_count: 0,
+          candidate_name: user.name,
+          candidate_department: user.department || 'General',
+          results: [],
+        },
+        'No open jobs found in database to benchmark against'
+      )
+    );
+  }
+
+  // Group open jobs by department and pick the best-fit job per department for this candidate
+  const deptBestMap = new Map();
+
+  for (const job of openJobs) {
+    const deptName = job.department || 'General';
+    const match = calculate503020Match(user, job);
+    const score = typeof match.matchPercentage === 'number' ? match.matchPercentage : 0;
+
+    const existing = deptBestMap.get(deptName);
+    if (!existing || score > existing.overall_ats_score) {
+      deptBestMap.set(deptName, {
+        department: deptName,
+        candidate: user.name,
+        jobTitle: job.title,
+        company: job.company,
+        overall_ats_score: score,
+        extracted_skills: match.matchedSkills || [],
+        missing_skills: match.missingSkills || [],
+        breakdown: match.breakdown || null,
+      });
+    }
+  }
+
+  const results = Array.from(deptBestMap.values()).sort(
+    (a, b) => b.overall_ats_score - a.overall_ats_score
+  );
 
   return res.status(200).json(
     new ApiResponse(
       200,
       {
-        benchmark_count: 4,
-        results: [
-          {
-            department: 'Computer Science & IT',
-            candidate: 'Muhammad Safwan',
-            overall_ats_score: 81,
-            cosine_similarity: 0.2737,
-            extracted_skills: ['React', 'Node.js', 'Express', 'MongoDB', 'PostgreSQL', 'Docker', 'Git', 'JavaScript'],
-          },
-          {
-            department: 'Civil & Mechanical Engineering',
-            candidate: 'Ahmed Ali',
-            overall_ats_score: 80,
-            cosine_similarity: 0.165,
-            extracted_skills: ['AutoCAD', 'SolidWorks', 'MATLAB', 'Finite Element Analysis (FEA)', 'Six Sigma'],
-          },
-          {
-            department: 'Business & Finance',
-            candidate: 'Sara Khan',
-            overall_ats_score: 80,
-            cosine_similarity: 0.2273,
-            extracted_skills: ['Financial Modeling', 'Advanced Excel', 'Power BI', 'QuickBooks', 'SQL', 'Auditing'],
-          },
-          {
-            department: 'Healthcare & Medical',
-            candidate: 'Dr. Ayesha Malik',
-            overall_ats_score: 81,
-            cosine_similarity: 0.3598,
-            extracted_skills: ['Patient Care', 'Diagnostics', 'Pharmacology', 'CPR', 'Infection Control', 'EMR'],
-          },
-        ],
+        benchmark_count: results.length,
+        candidate_name: user.name,
+        candidate_department: user.department || 'General',
+        results,
       },
-      'Multi-department benchmark retrieved from local fallback'
+      'Live multi-department benchmark evaluated for your profile'
     )
   );
 });
@@ -1206,10 +1339,25 @@ export const getCandidateRoleMatches = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user.id);
   if (!user) throw new ApiError(404, 'Candidate not found');
 
-  // 1. Fetch all active/open jobs
-  const jobs = await Job.find({ status: 'Open' })
+  // 1. Fetch active/open jobs filtered by candidate's role
+  const allOpenJobs = await Job.find({ status: 'Open' })
     .populate('employer', 'name email avatar headline companyName')
     .sort({ createdAt: -1 });
+
+  const userRole = (user.role || 'fresh_graduate').toLowerCase().trim();
+  const jobs = allOpenJobs.filter((job) => {
+    const t = (job.jobType || '').toLowerCase().trim();
+    if (userRole === 'student') {
+      return t.includes('intern') || t.includes('part') || t.includes('scholar');
+    }
+    if (userRole === 'fresh_graduate') {
+      return t.includes('entry') || t.includes('train') || t.includes('full');
+    }
+    if (userRole === 'experienced' || userRole === 'professional') {
+      return t.includes('mid') || t.includes('senior') || t.includes('exp') || t.includes('contract');
+    }
+    return true;
+  });
 
   // 2. Fetch candidate's applications
   const applications = await Application.find({ applicant: user._id }).select(

@@ -24,9 +24,6 @@ import {
   bulkUpdateEmployerVerificationAdmin,
   deleteEmployerAdmin,
   getAdminDashboardStats,
-  getAdminAiSettings,
-  updateAdminAiSettings,
-  resetAdminAiSettings,
   getAllSkillsAdmin,
   createSkillAdmin,
   deleteSkillAdmin,
@@ -71,26 +68,6 @@ router.get(
   protect,
   authorizeRoles('admin', 'super_admin'),
   getAdminDashboardStats
-);
-
-// AI Algorithm Settings & Matching Formulation Routes (Must be before :id)
-router.get(
-  '/admin/ai-settings',
-  protect,
-  authorizeRoles('admin', 'super_admin'),
-  getAdminAiSettings
-);
-router.put(
-  '/admin/ai-settings',
-  protect,
-  authorizeRoles('admin', 'super_admin'),
-  updateAdminAiSettings
-);
-router.post(
-  '/admin/ai-settings/reset',
-  protect,
-  authorizeRoles('admin', 'super_admin'),
-  resetAdminAiSettings
 );
 
 // Skills Taxonomy Database Admin Routes (Must be before :id)

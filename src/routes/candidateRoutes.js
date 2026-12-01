@@ -33,11 +33,11 @@ import { uploadAvatar, uploadResume } from '../middleware/uploadMiddleware.js';
 
 const router = express.Router();
 
-// Public / Semi-public AI Benchmark Demo endpoint (no token required)
-router.get('/benchmark-departments', getMultiDeptBenchmark);
-
-// All other candidate endpoints require authentication
+// All candidate endpoints require authentication
 router.use(protect);
+
+// Live Multi-Department Benchmark for logged-in candidate
+router.get('/benchmark-departments', getMultiDeptBenchmark);
 
 // 1. Profile Overview (GET & PUT)
 router.get('/dashboard', getCandidateDashboard);
