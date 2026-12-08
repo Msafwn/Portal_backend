@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { randomUUID } from 'crypto';
 import User from '../models/User.js';
 import Job from '../models/Job.js';
 import Application from '../models/Application.js';
@@ -7,10 +8,16 @@ import InterviewSession from '../models/InterviewSession.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { ApiError } from '../utils/ApiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import { getCandidateRoleMatchJobs } from '../utils/candidateJobMatching.js';
 import { calculate503020Match } from './jobController.js';
+import {
+  getAuthenticatedResumeDeliveryUrl,
+  uploadAvatarToCloudinary,
+  uploadResumeToCloudinary,
+} from '../config/cloudinary.js';
 
 /**
- * Calculate Comprehensive Candidate Profile Completion & ATS Metrics
+ * Calculate profile completion metrics from saved candidate data.
  */
 export const computeCandidateStats = (user) => {
   let completion = 0;
@@ -48,45 +55,6 @@ export const computeCandidateStats = (user) => {
 
   completion = Math.min(100, completion);
 
-  // Dynamic Profile-Derived AI Match Index (Calculated 100% from User Profile Data)
-  // 1. Technical Skills Qualification (up to 35%)
-  let skillsScore = 0;
-  if (skillsCount > 0) {
-    skillsScore = Math.min(30, skillsCount * 6);
-    const expertSkills = (user.skills || []).filter(
-      (s) => s.proficiency === 'Expert' || s.proficiency === 'Intermediate'
-    ).length;
-    if (expertSkills > 0) skillsScore += Math.min(5, expertSkills * 2);
-  }
-
-  // 2. Academic Qualification (up to 25%)
-  let eduScore = 0;
-  if (eduCount >= 1) {
-    eduScore = 20;
-    const hasCgpa = user.education.some((e) => e.cgpa || e.gradeOrCgpa);
-    if (hasCgpa) eduScore += 5;
-  }
-
-  // 3. Practical Experience & Projects (up to 20%)
-  let expScore = 0;
-  if (expCount > 0) {
-    expScore = Math.min(20, expCount * 10);
-  }
-
-  // 4. Resume & ATS Readability (up to 10%)
-  let resumeScore = (user.resumeFileName || user.resumeUrl) ? 10 : 0;
-
-  // 5. Professional Verification & Contact (up to 10%)
-  let verifiedScore = 0;
-  if (user.name && user.email) verifiedScore += 4;
-  if (user.phone && user.location) verifiedScore += 3;
-  if (user.links?.github || user.links?.linkedin || user.links?.portfolio) verifiedScore += 3;
-
-  let matchIndex = Math.min(
-    100,
-    Math.round(skillsScore + eduScore + expScore + resumeScore + verifiedScore)
-  );
-
   const checklist = {
     personalInfoVerified: Boolean(user.name && user.headline && user.bio),
     technicalSkillsAdded: skillsCount >= 3,
@@ -100,7 +68,6 @@ export const computeCandidateStats = (user) => {
 
   return {
     profileCompletion: completion,
-    matchIndex,
     skillsCount,
     educationCount: eduCount,
     experienceCount: expCount,
@@ -109,178 +76,48 @@ export const computeCandidateStats = (user) => {
   };
 };
 
-/**
- * Generate Real ATS Diagnostic Breakdown based on Candidate Profile
- */
-export const generateAtsAnalysis = (user) => {
-  const skillsCount = user.skills?.length || 0;
-  const eduCount = user.education?.length || 0;
-  const expList = user.experience || [];
-  const expCount = expList.filter((x) => x.type !== 'project').length;
-  const projectCount = expList.filter((x) => x.type === 'project').length;
-  const hasLinks = Boolean(user.links?.github || user.links?.linkedin || user.links?.portfolio);
-  const hasContact = Boolean(user.phone && user.email);
-  const hasResume = Boolean(user.resumeFileName || user.resumeUrl);
-
-  const actionVerbRegex = /\b(built|developed|created|implemented|designed|managed|led|optimized|engineered|architected|deployed|integrated)\b/i;
-  const hasActionVerbs = expList.some((x) => actionVerbRegex.test(x.description || x.title || ''));
-
-  let contactScore = 60;
-  if (hasContact) contactScore += 25;
-  if (hasLinks) contactScore += 15;
-
-  let skillsScore = Math.min(100, Math.max(50, 45 + skillsCount * 8));
-  let expScore = expCount === 0 ? 55 : Math.min(100, 65 + expCount * 12);
-  let eduScore = eduCount >= 1 ? 100 : 50;
-
-  let projectScore = 50;
-  if (projectCount > 0) projectScore += Math.min(35, projectCount * 15);
-  if (hasLinks) projectScore += 15;
-  projectScore = Math.min(100, projectScore);
-
-  let formattingScore = hasResume ? 95 : 65;
-
-  const quickMetrics = {
-    keywordMatchRate: Math.min(98, Math.max(50, 42 + skillsCount * 7)),
-    formattingHealth: hasResume ? 95 : 60,
-    actionVerbsImpact: hasActionVerbs ? 88 : (expCount > 0 ? 74 : 58),
-    portfolioVerification: (hasLinks || projectCount > 0) ? 90 : 62,
-  };
-
-  const overallAts = Math.round(
-    contactScore * 0.12 +
-    skillsScore * 0.28 +
-    expScore * 0.22 +
-    eduScore * 0.18 +
-    projectScore * 0.12 +
-    formattingScore * 0.08
-  );
-
-  const sections = [
-    {
-      title: 'Contact & Profile Links',
-      score: contactScore,
-      status: contactScore >= 90 ? 'Passed' : 'Needs Attention',
-      notes:
-        hasContact && hasLinks
-          ? 'Full Name, Phone, Email, and Professional Links verified.'
-          : 'Ensure Phone, Email, and LinkedIn/GitHub links are provided in profile.',
-    },
-    {
-      title: 'Core Technical Skills',
-      score: skillsScore,
-      status: skillsScore >= 80 ? 'Passed' : 'Needs Attention',
-      notes: `${skillsCount} industry skills indexed for automated role filtering.`,
-    },
-    {
-      title: 'Work & Internship Experience',
-      score: expScore,
-      status: expScore >= 75 ? 'Passed' : 'Needs Polish',
-      notes:
-        expCount > 0
-          ? `${expCount} corporate/internship roles documented with measurable deliverables.`
-          : 'Add work experience or industry internships to improve employer ranking.',
-    },
-    {
-      title: 'Academic Education & Degree',
-      score: eduScore,
-      status: eduScore >= 90 ? 'Passed' : 'Needs Attention',
-      notes:
-        eduCount > 0
-          ? `${user.education[0]?.degree || 'Degree'} verified with academic performance metrics.`
-          : 'Add at least one academic degree or certification.',
-    },
-    {
-      title: 'Projects & Practical Portfolio',
-      score: projectScore,
-      status: projectScore >= 80 ? 'Passed' : 'Needs Polish',
-      notes:
-        projectCount > 0 || hasLinks
-          ? `${projectCount} capstone/software projects indexed with repository links.`
-          : 'Include active GitHub repository links or capstone project deliverables.',
-    },
-    {
-      title: 'Formatting & ATS Readability',
-      score: formattingScore,
-      status: formattingScore >= 90 ? 'Passed' : 'Action Required',
-      notes: hasResume
-        ? `Clean machine-readable document (${user.resumeFileName || 'Resume'}) verified by ATS parser.`
-        : 'Upload PDF or DOCX resume to achieve 95% single-column ATS formatting score.',
-    },
-  ];
-
-  let recommendation = '';
-  if (overallAts >= 90) {
-    recommendation = 'Your resume and credentials are exceptionally optimized for top-tier employer shortlists! Keep projects and certifications updated.';
-  } else if (!hasResume) {
-    recommendation = 'Upload your latest PDF or DOCX resume to immediately boost formatting score and unlock 90+ ATS readiness.';
-  } else if (skillsCount < 5) {
-    recommendation = `Add ${5 - skillsCount} more technical skills to increase your keyword match rate above 90% for employer search algorithms.`;
-  } else if (expCount === 0 && projectCount === 0) {
-    recommendation = 'Add at least 1 internship or university project to demonstrate practical deliverables and reach 95+ ATS score.';
-  } else {
-    recommendation = 'Add quantifiable outcomes to your experience (e.g. "Optimized API response time by 30%") and ensure your GitHub profile is linked.';
-  }
-
-  const readinessBadge =
-    overallAts >= 85
-      ? 'High ATS Readiness'
-      : overallAts >= 70
-      ? 'Moderate ATS Readiness'
-      : 'Needs Optimization';
-
-  return {
-    overallScore: overallAts,
-    readinessBadge,
-    quickMetrics,
-    sections,
-    recommendation,
-  };
-};
-
 const PYTHON_AI_URL = process.env.PYTHON_AI_URL || 'http://127.0.0.1:8000';
 
 /**
  * Scan an actual uploaded PDF/DOCX resume file via Python NLP (/api/evaluate-resume-file)
  */
-export const callPythonAiResumeFileScan = async (user, filePath, originalFilename = 'resume.pdf') => {
+export const callPythonAiResumeFileScan = async (user, fileSource, originalFilename = 'resume.pdf') => {
   try {
-    if (!filePath || !fs.existsSync(filePath)) {
+    const hasBuffer = Buffer.isBuffer(fileSource);
+    if (!hasBuffer && (!fileSource || !fs.existsSync(fileSource))) {
       return null;
     }
 
-    // Build a department-appropriate target job description from MongoDB or user department
+    // Compare the resume with an open job from the candidate's saved department when available.
     let targetJobDescription = '';
     try {
       const dept = (user.department || '').trim();
       const matchingJob = dept
-        ? await Job.findOne({ status: 'Open', department: new RegExp(dept.split('&')[0].trim(), 'i') }).lean()
-        : await Job.findOne({ status: 'Open' }).lean();
+        ? await Job.findOne({
+            status: 'Open',
+            department: new RegExp(dept.split('&')[0].trim(), 'i'),
+          }).lean()
+        : null;
       if (matchingJob) {
         const reqSkills = (matchingJob.requiredSkills || []).join(', ');
         targetJobDescription = `${matchingJob.title} in ${matchingJob.department}. Required skills: ${reqSkills}. ${matchingJob.description || ''}`.trim();
       }
-    } catch {
-      // ignore job lookup errors
+    } catch (error) {
+      console.warn('Could not load a department-matched job for resume analysis:', error);
     }
-
     if (!targetJobDescription) {
-      const deptLower = (user.department || '').toLowerCase();
-      if (deptLower.includes('med') || deptLower.includes('health') || deptLower.includes('pharm')) {
-        targetJobDescription = 'Medical Officer / Clinical Pharmacist with expertise in Patient Care, Clinical Diagnosis, Pharmacology, EMR, and Infection Control.';
-      } else if (deptLower.includes('eng') || deptLower.includes('civil') || deptLower.includes('mech') || deptLower.includes('elect')) {
-        targetJobDescription = 'Site / Design Engineer with expertise in AutoCAD, Structural Analysis, SolidWorks, MATLAB, Safety Standards, and Project Management.';
-      } else if (deptLower.includes('biz') || deptLower.includes('business') || deptLower.includes('fin') || deptLower.includes('account')) {
-        targetJobDescription = 'Financial & Business Analyst with expertise in Financial Modeling, Excel, Power BI, Accounting, Forecasting, and Auditing.';
-      } else {
-        targetJobDescription = 'Software Engineer with expertise in React, Node.js, Python, SQL, MongoDB, REST APIs, and Git.';
-      }
+      targetJobDescription =
+        'Software and professional role. Assess the resume for relevant skills, education, work experience, projects, and certifications.';
     }
 
-    const fileBuffer = fs.readFileSync(filePath);
+    const fileBuffer = hasBuffer ? fileSource : fs.readFileSync(fileSource);
     const form = new FormData();
-    form.append('file', new Blob([fileBuffer]), originalFilename || path.basename(filePath));
-    form.append('candidate_name', user.name || 'Candidate');
+    form.append(
+      'file',
+      new Blob([fileBuffer]),
+      originalFilename || (hasBuffer ? 'resume.pdf' : path.basename(fileSource))
+    );
+    form.append('candidate_name', user.name);
     form.append('job_description', targetJobDescription);
 
     const pyRes = await fetch(`${PYTHON_AI_URL}/api/evaluate-resume-file`, {
@@ -309,7 +146,7 @@ export const callPythonAiResumeFileScan = async (user, filePath, originalFilenam
     const recommendation =
       ev.ai_feedback?.actionable_tips?.[0] ||
       ev.ai_feedback?.summary ||
-      'Keep tailoring your resume with quantifiable achievements and domain keywords.';
+      null;
 
     const atsAnalysis = {
       overallScore,
@@ -318,16 +155,38 @@ export const callPythonAiResumeFileScan = async (user, filePath, originalFilenam
       recommendation,
       extractedSkills: Array.isArray(ev.extracted_skills) ? ev.extracted_skills : [],
       quickMetrics: {
-        skillsCount: ev.skills_count || (ev.extracted_skills || []).length,
-        matchPercentage: ev.mathematical_match?.match_percentage || 0,
-        sourceType: ev.source_type || 'PDF',
-        nerEngine: ev.custom_nlp?.engine || 'spaCy + Gazetteer',
+        skillsCount:
+          typeof ev.skills_count === 'number'
+            ? ev.skills_count
+            : Array.isArray(ev.extracted_skills)
+            ? ev.extracted_skills.length
+            : null,
+        matchPercentage: ev.mathematical_match?.match_percentage ?? null,
+        sourceType: ev.source_type ?? null,
+        nerEngine: ev.custom_nlp?.engine ?? null,
       },
     };
 
-    return { atsAnalysis, extractedSkills: atsAnalysis.extractedSkills, raw: ev };
+    const draft = ev.profile_draft && typeof ev.profile_draft === 'object'
+      ? ev.profile_draft
+      : {};
+    const profileDraft = {
+      skills: Array.isArray(draft.skills)
+        ? draft.skills
+        : atsAnalysis.extractedSkills,
+      education: Array.isArray(draft.education) ? draft.education : [],
+      experience: Array.isArray(draft.experience) ? draft.experience : [],
+      certifications: Array.isArray(draft.certifications) ? draft.certifications : [],
+    };
+
+    return {
+      atsAnalysis,
+      extractedSkills: atsAnalysis.extractedSkills,
+      profileDraft,
+      raw: ev,
+    };
   } catch (err) {
-    console.warn('Python resume file scan failed, using profile evaluation fallback:', err.message);
+    console.warn('Python resume file scan failed:', err.message);
     return null;
   }
 };
@@ -341,8 +200,8 @@ export const callPythonAiCandidateEvaluation = async (user) => {
       name: user.name || 'Candidate',
       headline: user.headline || '',
       bio: user.bio || '',
-      department: user.department || 'Information Technology',
-      role: user.role || 'student',
+      department: user.department || '',
+      role: user.role || '',
       phone: user.phone || '',
       location: user.location || '',
       skills: (user.skills || []).map((s) =>
@@ -354,7 +213,7 @@ export const callPythonAiCandidateEvaluation = async (user) => {
         field: e.field || '',
         cgpa: e.cgpa || e.gradeOrCgpa || '',
         graduationYear: e.graduationYear || '',
-        status: e.status || 'Completed',
+        status: e.status || '',
       })),
       experience: (user.experience || []).map((x) => ({
         type: x.type || 'experience',
@@ -378,33 +237,49 @@ export const callPythonAiCandidateEvaluation = async (user) => {
       }
     );
 
-    if (response.ok) {
-      const result = await response.json();
-      return {
-        stats: {
-          profileCompletion: result.data.profileCompletion,
-          matchIndex: result.data.matchIndex,
-          skillsCount: result.data.skillsCount,
-          educationCount: result.data.educationCount,
-          experienceCount: result.data.experienceCount,
-          checklist: result.data.checklist,
-          nlpDetails: result.data.nlpDetails,
-          engine: 'Python Hybrid NLP Microservice (spaCy + TF-IDF)',
-        },
-        atsAnalysis: result.data.atsAnalysis,
-      };
+    if (!response.ok) {
+      throw new Error(`Python AI service returned HTTP ${response.status}`);
     }
-  } catch (err) {
-    console.warn(
-      '⚠️ Python AI microservice not reachable, using local fallback:',
-      err.message
-    );
-  }
+    const result = await response.json();
+    const data = result?.data;
+    if (
+      typeof data?.profileCompletion !== 'number' ||
+      typeof data?.matchIndex !== 'number' ||
+      !data.atsAnalysis
+    ) {
+      throw new Error('Python AI service returned an invalid candidate analysis.');
+    }
 
-  // Graceful Fallback
-  const stats = computeCandidateStats(user);
-  const atsAnalysis = generateAtsAnalysis(user);
-  return { stats, atsAnalysis };
+    const checklist = data.checklist || {};
+    return {
+      stats: {
+        profileCompletion: data.profileCompletion,
+        matchIndex: data.matchIndex,
+        skillsCount: data.skillsCount,
+        educationCount: data.educationCount,
+        experienceCount: data.experienceCount,
+        checklist: {
+          ...checklist,
+          academicCredentialsRecorded:
+            checklist.academicCredentialsRecorded ??
+            checklist.academicQualificationsRecorded,
+        },
+        nlpDetails: data.nlpDetails,
+        engine: 'Python Hybrid NLP Microservice (spaCy + TF-IDF)',
+        aiAvailable: true,
+      },
+      atsAnalysis: data.atsAnalysis,
+    };
+  } catch (err) {
+    console.warn('Python AI candidate analysis unavailable:', err.message);
+    return {
+      stats: {
+        ...computeCandidateStats(user),
+        aiAvailable: false,
+      },
+      atsAnalysis: null,
+    };
+  }
 };
 
 // ==========================================
@@ -437,7 +312,7 @@ export const getCandidateDashboard = asyncHandler(async (req, res) => {
     .sort({ createdAt: -1 })
     .lean();
 
-  // 3. Evaluate stats via Python AI or local fallback
+  // AI analysis can be unavailable; profile and application data remain usable.
   const { stats, atsAnalysis } = await callPythonAiCandidateEvaluation(user);
 
   return res.status(200).json(
@@ -522,10 +397,10 @@ export const updateCandidateProfile = asyncHandler(async (req, res) => {
   if (req.body.skills !== undefined && Array.isArray(req.body.skills)) {
     user.skills = req.body.skills.map((s) =>
       typeof s === 'string'
-        ? { name: s.trim().toLowerCase(), proficiency: 'Intermediate' }
+        ? { name: s.trim().toLowerCase() }
         : {
             name: (s.name || '').trim().toLowerCase(),
-            proficiency: s.proficiency || 'Intermediate',
+            ...(s.proficiency && { proficiency: s.proficiency }),
             ...(s.skill && { skill: s.skill }),
           }
     );
@@ -537,7 +412,7 @@ export const updateCandidateProfile = asyncHandler(async (req, res) => {
       ...(edu._id && { _id: edu._id }),
       degree: edu.degree || '',
       institute: edu.institute || '',
-      field: edu.field || user.department || '',
+      field: edu.field || '',
       startYear:
         edu.startYear ||
         (edu.graduationYear ? Number(edu.graduationYear) - 4 : undefined),
@@ -551,7 +426,7 @@ export const updateCandidateProfile = asyncHandler(async (req, res) => {
           : '',
       gradeOrCgpa: edu.gradeOrCgpa || edu.cgpa || '',
       cgpa: edu.cgpa || edu.gradeOrCgpa || '',
-      status: edu.status || 'Completed',
+      status: edu.status || undefined,
     }));
   }
 
@@ -567,7 +442,7 @@ export const updateCandidateProfile = asyncHandler(async (req, res) => {
       startDate: exp.startDate || undefined,
       endDate: exp.endDate || undefined,
       current: exp.current || false,
-      description: exp.description || exp.duration || '',
+      description: exp.description || '',
       link: exp.link || '',
     }));
   }
@@ -626,8 +501,16 @@ export const uploadAvatarFile = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'Candidate not found');
   }
 
-  // File served via public folder: /uploads/avatars/...
-  const avatarUrl = `/uploads/avatars/${req.file.filename}`;
+  const publicId = `candidate-avatars/${user._id}`;
+  const cloudinaryAsset = await uploadAvatarToCloudinary(
+    req.file.buffer,
+    publicId
+  );
+  if (!cloudinaryAsset.secure_url) {
+    throw new ApiError(502, 'Cloudinary did not return the avatar URL.');
+  }
+
+  const avatarUrl = cloudinaryAsset.secure_url;
   user.avatar = avatarUrl;
   await user.save();
 
@@ -678,7 +561,7 @@ export const addSkill = asyncHandler(async (req, res) => {
 
   user.skills.push({
     name: cleanName,
-    proficiency: proficiency || 'Intermediate',
+    ...(proficiency && { proficiency }),
   });
 
   await user.save();
@@ -701,10 +584,10 @@ export const updateSkills = asyncHandler(async (req, res) => {
 
   user.skills = skills.slice(0, 15).map((s) =>
     typeof s === 'string'
-      ? { name: s.trim().toLowerCase(), proficiency: 'Intermediate' }
+      ? { name: s.trim().toLowerCase() }
       : {
           name: (s.name || '').trim().toLowerCase(),
-          proficiency: s.proficiency || 'Intermediate',
+          ...(s.proficiency && { proficiency: s.proficiency }),
         }
   );
 
@@ -760,8 +643,8 @@ export const getEducation = asyncHandler(async (req, res) => {
 export const addEducation = asyncHandler(async (req, res) => {
   const { degree, institute, field, cgpa, graduationYear, status } = req.body;
 
-  if (!degree || !institute) {
-    throw new ApiError(400, 'Degree and Institute are required');
+  if (!degree || !institute || !status?.trim()) {
+    throw new ApiError(400, 'Degree, institute, and enrollment status are required');
   }
 
   const user = await User.findById(req.user.id);
@@ -770,12 +653,12 @@ export const addEducation = asyncHandler(async (req, res) => {
   user.education.unshift({
     degree: degree.trim(),
     institute: institute.trim(),
-    field: field?.trim() || user.department,
-    cgpa: cgpa?.trim() || '3.70 / 4.0',
-    gradeOrCgpa: cgpa?.trim() || '3.70 / 4.0',
-    graduationYear: graduationYear ? String(graduationYear).trim() : '2026',
+    field: field?.trim() || '',
+    cgpa: cgpa?.trim() || '',
+    gradeOrCgpa: cgpa?.trim() || '',
+    graduationYear: graduationYear ? String(graduationYear).trim() : '',
     endYear: graduationYear ? Number(graduationYear) : undefined,
-    status: status || 'Completed',
+    status: status?.trim() || '',
   });
 
   await user.save();
@@ -877,8 +760,8 @@ export const addExperience = asyncHandler(async (req, res) => {
   const { type, title, company, duration, description, link, location } =
     req.body;
 
-  if (!title) {
-    throw new ApiError(400, 'Job or Project title is required');
+  if (!title?.trim() || !company?.trim()) {
+    throw new ApiError(400, 'Title and company or project organization are required');
   }
 
   const user = await User.findById(req.user.id);
@@ -887,12 +770,9 @@ export const addExperience = asyncHandler(async (req, res) => {
   user.experience.unshift({
     type: type || 'experience',
     title: title.trim(),
-    company:
-      company?.trim() || (type === 'project' ? 'Portfolio Project' : 'Company'),
-    duration: duration?.trim() || '2025 – Present',
-    description:
-      description?.trim() ||
-      'Hands-on practical deliverables and accomplishments.',
+    company: company.trim(),
+    duration: duration?.trim() || '',
+    description: description?.trim() || '',
     link: link?.trim() || '',
     location: location?.trim() || '',
   });
@@ -1050,34 +930,39 @@ export const uploadResumeFile = asyncHandler(async (req, res) => {
     throw new ApiError(400, 'Please upload a PDF or DOC/DOCX resume file');
   }
 
-  const user = await User.findById(req.user.id);
+  const user = await User.findById(req.user.id).select(
+    '+resumeCloudinaryPublicId'
+  );
   if (!user) throw new ApiError(404, 'Candidate not found');
 
-  const resumeUrl = `/uploads/resumes/${req.file.filename}`;
   const fileName = req.file.originalname;
   const fileSize = `${(req.file.size / (1024 * 1024)).toFixed(1)} MB`;
+  const publicId = `candidate-resume-${randomUUID()}${path.extname(fileName).toLowerCase()}`;
+  const cloudinaryAsset = await uploadResumeToCloudinary(
+    req.file.buffer,
+    publicId
+  );
+  const resumeUrl = `/uploads/resumes/${cloudinaryAsset.public_id}`;
 
   user.resumeUrl = resumeUrl;
+  user.resumeCloudinaryPublicId = cloudinaryAsset.public_id;
   user.resumeFileName = fileName;
   user.resumeFileSize = fileSize;
   user.resumeUploadedAt = new Date();
 
   // Scan the uploaded PDF/DOCX file via Python NLP (PyMuPDF + spaCy NER + TF-IDF)
-  const fileScanResult = await callPythonAiResumeFileScan(user, req.file.path, fileName);
+  const fileScanResult = await callPythonAiResumeFileScan(
+    user,
+    req.file.buffer,
+    fileName
+  );
   const extractedSkills = fileScanResult?.extractedSkills || [];
-
-  if (extractedSkills.length > 0) {
-    const existingKeys = new Set(
-      (user.skills || []).map((s) => (typeof s === 'string' ? s : s?.name || '').trim().toLowerCase())
-    );
-    extractedSkills.forEach((sk) => {
-      const clean = String(sk || '').trim();
-      if (clean && !existingKeys.has(clean.toLowerCase())) {
-        existingKeys.add(clean.toLowerCase());
-        user.skills.push({ name: clean, proficiency: 'Intermediate' });
-      }
-    });
-  }
+  const profileDraft = fileScanResult?.profileDraft || {
+    skills: extractedSkills,
+    education: [],
+    experience: [],
+    certifications: [],
+  };
 
   await user.save();
 
@@ -1093,9 +978,128 @@ export const uploadResumeFile = asyncHandler(async (req, res) => {
           resumeUploadedAt: user.resumeUploadedAt,
           atsAnalysis,
           extractedSkills,
-          updatedSkills: user.skills,
+          profileDraft,
+          requiresReview: true,
         },
-        'Resume file uploaded and scanned by Python NLP ATS engine'
+        atsAnalysis
+          ? 'Resume uploaded and analyzed by the Python NLP service'
+          : 'Resume uploaded; AI analysis is currently unavailable'
+      )
+    );
+  });
+
+  export const confirmResumeProfileDraft = asyncHandler(async (req, res) => {
+    const user = await User.findById(req.user.id);
+    if (!user) throw new ApiError(404, 'Candidate not found');
+
+    const { skills = [], education = [], experience = [], certifications = [] } = req.body;
+
+    if (
+      !Array.isArray(skills) ||
+      !Array.isArray(education) ||
+      !Array.isArray(experience) ||
+      !Array.isArray(certifications)
+    ) {
+      throw new ApiError(400, 'Review payload must contain arrays for profile fields');
+    }
+
+    const existingSkillKeys = new Set(
+      (user.skills || []).map((item) =>
+        String(typeof item === 'string' ? item : item?.name || '')
+          .trim()
+          .toLowerCase()
+      )
+    );
+    skills.forEach((skill) => {
+      const name = typeof skill === 'string' ? skill : skill?.name;
+      const cleanName = String(name || '').trim();
+      if (cleanName && !existingSkillKeys.has(cleanName.toLowerCase())) {
+        existingSkillKeys.add(cleanName.toLowerCase());
+        user.skills.push({ name: cleanName.toLowerCase() });
+      }
+    });
+
+    const educationKey = (item) =>
+      `${String(item.degree || '').trim().toLowerCase()}|${String(item.institute || '').trim().toLowerCase()}|${String(item.graduationYear || item.endYear || '').trim()}`;
+    const existingEducationKeys = new Set(
+      (user.education || []).map(educationKey)
+    );
+    education.forEach((item) => {
+      const degree = String(item.degree || '').trim();
+      const institute = String(item.institute || '').trim();
+      if (!degree || !institute) return;
+      const key = educationKey(item);
+      if (existingEducationKeys.has(key)) return;
+      existingEducationKeys.add(key);
+      user.education.push({
+        degree,
+        institute,
+        field: String(item.field || '').trim(),
+        startYear: item.startYear ? Number(item.startYear) : undefined,
+        endYear: item.endYear ? Number(item.endYear) : undefined,
+        graduationYear: String(item.graduationYear || item.endYear || '').trim(),
+        gradeOrCgpa: String(item.gradeOrCgpa || item.cgpa || '').trim(),
+        cgpa: String(item.cgpa || item.gradeOrCgpa || '').trim(),
+        status: String(item.status || 'Completed').trim(),
+      });
+    });
+
+    const experienceKey = (item) =>
+      `${String(item.title || '').trim().toLowerCase()}|${String(item.company || '').trim().toLowerCase()}|${String(item.duration || '').trim().toLowerCase()}`;
+    const existingExperienceKeys = new Set(
+      (user.experience || []).map(experienceKey)
+    );
+    experience.forEach((item) => {
+      const title = String(item.title || '').trim();
+      const company = String(item.company || '').trim();
+      if (!title || !company) return;
+      const key = experienceKey(item);
+      if (existingExperienceKeys.has(key)) return;
+      existingExperienceKeys.add(key);
+      user.experience.push({
+        type: item.type === 'project' ? 'project' : 'experience',
+        title,
+        company,
+        duration: String(item.duration || '').trim(),
+        location: String(item.location || '').trim(),
+        startDate: item.startDate || undefined,
+        endDate: item.endDate || undefined,
+        current: Boolean(item.current),
+        description: String(item.description || '').trim(),
+        link: String(item.link || '').trim(),
+      });
+    });
+
+    const existingCertificationKeys = new Set(
+      (user.certifications || []).map((item) =>
+        String(item.name || '').trim().toLowerCase()
+      )
+    );
+    certifications.forEach((item) => {
+      const name = String(item.name || '').trim();
+      if (!name || existingCertificationKeys.has(name.toLowerCase())) return;
+      existingCertificationKeys.add(name.toLowerCase());
+      user.certifications.push({
+        name,
+        issuingOrganization: String(item.issuingOrganization || '').trim(),
+        issueDate: item.issueDate || undefined,
+        credentialUrl: String(item.credentialUrl || '').trim(),
+      });
+    });
+
+    await user.save();
+
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          profile: user,
+          skills: user.skills,
+          education: user.education,
+          experience: user.experience,
+          certifications: user.certifications,
+        },
+        'Reviewed resume profile information saved successfully'
       )
     );
   });
@@ -1110,43 +1114,102 @@ export const getSecureResumeFile = asyncHandler(async (req, res) => {
     throw new ApiError(400, 'Filename parameter is required');
   }
 
-  // Sanitize filename to prevent directory traversal
   const safeFilename = path.basename(filename);
+  const resumeUrl = `/uploads/resumes/${safeFilename}`;
   const filePath = path.join(process.cwd(), 'public', 'uploads', 'resumes', safeFilename);
+  const localFileExists = fs.existsSync(filePath);
+  const resumeOwner = await User.findOne({
+    role: { $in: ['student', 'fresh_graduate', 'experienced', 'professional'] },
+    resumeUrl,
+  }).select('_id resumeFileName +resumeCloudinaryPublicId');
 
-  if (!fs.existsSync(filePath)) {
-    throw new ApiError(404, 'The requested resume document could not be found');
+  let authorized = req.user.role === 'admin';
+  let cloudinaryPublicId = resumeOwner?.resumeCloudinaryPublicId || '';
+  let resumeFileName = resumeOwner?.resumeFileName || safeFilename;
+
+  if (req.user.role === 'admin' && !cloudinaryPublicId) {
+    const application = await Application.findOne({ resumeUrl }).select(
+      '+resumeCloudinaryPublicId resumeFileName'
+    );
+    cloudinaryPublicId = application?.resumeCloudinaryPublicId || '';
+    resumeFileName = application?.resumeFileName || resumeFileName;
   }
 
-  // 1. Admin has global audit access
-  if (req.user.role === 'admin') {
-    return res.sendFile(filePath);
+  if (
+    ['student', 'fresh_graduate', 'experienced', 'professional'].includes(
+      req.user.role
+    ) &&
+    req.user.resumeUrl === resumeUrl
+  ) {
+    authorized = true;
+    const candidate = await User.findById(req.user._id).select(
+      'resumeFileName +resumeCloudinaryPublicId'
+    );
+    cloudinaryPublicId =
+      candidate?.resumeCloudinaryPublicId || cloudinaryPublicId;
+    resumeFileName = candidate?.resumeFileName || resumeFileName;
   }
 
-  // 2. Candidate can access their own resume
-  if (req.user.resumeUrl && req.user.resumeUrl.includes(safeFilename)) {
-    return res.sendFile(filePath);
-  }
-
-  // 3. Employer can access if candidate applied to any of employer's jobs
   if (req.user.role === 'employer') {
     const employerJobs = await Job.find({ employer: req.user._id }).select('_id');
     const jobIds = employerJobs.map((j) => j._id);
+    const applicationCriteria = [{ resumeUrl }];
+    if (resumeOwner?._id) {
+      applicationCriteria.push({ applicant: resumeOwner._id });
+    }
 
-    const hasApplication = await Application.findOne({
+    const application = await Application.findOne({
       job: { $in: jobIds },
-      resumeUrl: { $regex: safeFilename },
-    });
+      $or: applicationCriteria,
+    }).select('+resumeCloudinaryPublicId resumeFileName');
 
-    if (hasApplication) {
-      return res.sendFile(filePath);
+    if (application) {
+      authorized = true;
+      cloudinaryPublicId =
+        application.resumeCloudinaryPublicId || cloudinaryPublicId;
+      resumeFileName = application.resumeFileName || resumeFileName;
     }
   }
 
-  throw new ApiError(
-    403,
-    'Access Denied: You do not have permission to view or download this candidate resume'
-  );
+  if (!authorized) {
+    throw new ApiError(
+      403,
+      'Access Denied: You do not have permission to view or download this candidate resume'
+    );
+  }
+
+  if (localFileExists) {
+    return res.sendFile(filePath);
+  }
+
+  if (!cloudinaryPublicId) {
+    throw new ApiError(404, 'The requested resume document could not be found');
+  }
+
+  const deliveryUrl = getAuthenticatedResumeDeliveryUrl(cloudinaryPublicId);
+  const cloudinaryResponse = await fetch(deliveryUrl);
+  if (!cloudinaryResponse.ok) {
+    throw new ApiError(
+      cloudinaryResponse.status === 404 ? 404 : 502,
+      'Cloudinary could not deliver the requested resume document'
+    );
+  }
+
+  const fileBuffer = Buffer.from(await cloudinaryResponse.arrayBuffer());
+  const safeDownloadName = path
+    .basename(resumeFileName)
+    .replace(/[\r\n"]/g, '_');
+
+  res.set({
+    'Content-Type':
+      cloudinaryResponse.headers.get('content-type') ||
+      'application/octet-stream',
+    'Content-Disposition': `inline; filename="${safeDownloadName}"`,
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+
+  return res.status(200).send(fileBuffer);
 });
 
 export const updateResume = asyncHandler(async (req, res) => {
@@ -1174,7 +1237,9 @@ export const updateResume = asyncHandler(async (req, res) => {
         resumeUploadedAt: user.resumeUploadedAt,
         atsAnalysis,
       },
-      'Candidate resume synchronized with ATS scoring engine'
+      atsAnalysis
+        ? 'Candidate resume synchronized and analyzed'
+        : 'Candidate resume synchronized; AI analysis is currently unavailable'
     )
   );
 });
@@ -1185,6 +1250,7 @@ export const deleteResume = asyncHandler(async (req, res) => {
   if (!user) throw new ApiError(404, 'Candidate not found');
 
   user.resumeUrl = '';
+  user.resumeCloudinaryPublicId = '';
   user.resumeFileName = '';
   user.resumeFileSize = '';
   user.resumeUploadedAt = null;
@@ -1209,11 +1275,32 @@ export const deleteResume = asyncHandler(async (req, res) => {
 });
 
 export const getResumeAnalysis = asyncHandler(async (req, res) => {
-  const user = await User.findById(req.user.id);
+  const user = await User.findById(req.user.id).select(
+    '+resumeCloudinaryPublicId'
+  );
   if (!user) throw new ApiError(404, 'Candidate not found');
 
   let atsAnalysis = null;
-  if (user.resumeUrl && user.resumeUrl.startsWith('/uploads/')) {
+  if (user.resumeCloudinaryPublicId) {
+    const deliveryUrl = getAuthenticatedResumeDeliveryUrl(
+      user.resumeCloudinaryPublicId
+    );
+    const cloudinaryResponse = await fetch(deliveryUrl);
+    if (!cloudinaryResponse.ok) {
+      throw new ApiError(
+        502,
+        'Cloudinary could not provide the resume for analysis'
+      );
+    }
+
+    const fileBuffer = Buffer.from(await cloudinaryResponse.arrayBuffer());
+    const fileScan = await callPythonAiResumeFileScan(
+      user,
+      fileBuffer,
+      user.resumeFileName || 'resume.pdf'
+    );
+    atsAnalysis = fileScan?.atsAnalysis || null;
+  } else if (user.resumeUrl && user.resumeUrl.startsWith('/uploads/')) {
     const diskPath = path.join(process.cwd(), user.resumeUrl.replace(/^\//, ''));
     const fileScan = await callPythonAiResumeFileScan(user, diskPath, user.resumeFileName || 'resume.pdf');
     if (fileScan?.atsAnalysis) {
@@ -1232,7 +1319,9 @@ export const getResumeAnalysis = asyncHandler(async (req, res) => {
       new ApiResponse(
         200,
         atsAnalysis,
-        'ATS diagnostic evaluation report generated successfully'
+        atsAnalysis
+          ? 'ATS diagnostic evaluation report generated successfully'
+          : 'ATS diagnostic evaluation is currently unavailable'
       )
     );
 });
@@ -1251,7 +1340,7 @@ export const getMultiDeptBenchmark = asyncHandler(async (req, res) => {
         {
           benchmark_count: 0,
           candidate_name: user.name,
-          candidate_department: user.department || 'General',
+          candidate_department: user.department || '',
           results: [],
         },
         'No open jobs found in database to benchmark against'
@@ -1263,7 +1352,7 @@ export const getMultiDeptBenchmark = asyncHandler(async (req, res) => {
   const deptBestMap = new Map();
 
   for (const job of openJobs) {
-    const deptName = job.department || 'General';
+    const deptName = job.department || '';
     const match = calculate503020Match(user, job);
     const score = typeof match.matchPercentage === 'number' ? match.matchPercentage : 0;
 
@@ -1292,7 +1381,7 @@ export const getMultiDeptBenchmark = asyncHandler(async (req, res) => {
       {
         benchmark_count: results.length,
         candidate_name: user.name,
-        candidate_department: user.department || 'General',
+        candidate_department: user.department || '',
         results,
       },
       'Live multi-department benchmark evaluated for your profile'
@@ -1339,25 +1428,12 @@ export const getCandidateRoleMatches = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user.id);
   if (!user) throw new ApiError(404, 'Candidate not found');
 
-  // 1. Fetch active/open jobs filtered by candidate's role
+  // 1. Fetch active/open jobs matched to the candidate profile
   const allOpenJobs = await Job.find({ status: 'Open' })
     .populate('employer', 'name email avatar headline companyName')
     .sort({ createdAt: -1 });
 
-  const userRole = (user.role || 'fresh_graduate').toLowerCase().trim();
-  const jobs = allOpenJobs.filter((job) => {
-    const t = (job.jobType || '').toLowerCase().trim();
-    if (userRole === 'student') {
-      return t.includes('intern') || t.includes('part') || t.includes('scholar');
-    }
-    if (userRole === 'fresh_graduate') {
-      return t.includes('entry') || t.includes('train') || t.includes('full');
-    }
-    if (userRole === 'experienced' || userRole === 'professional') {
-      return t.includes('mid') || t.includes('senior') || t.includes('exp') || t.includes('contract');
-    }
-    return true;
-  });
+  const jobs = getCandidateRoleMatchJobs(allOpenJobs, user);
 
   // 2. Fetch candidate's applications
   const applications = await Application.find({ applicant: user._id }).select(
@@ -1365,87 +1441,10 @@ export const getCandidateRoleMatches = asyncHandler(async (req, res) => {
   );
   const appliedJobIds = new Set(applications.map((a) => a.job.toString()));
 
-  // 3. Evaluate 50-30-20 match for each job
-  const candidateSkills = (user.skills || []).map((s) =>
-    (typeof s === 'string' ? s : s?.name || '').trim().toLowerCase()
-  );
-
+  // 3. Evaluate each job with the same live scorer used by the job feed
+  const candidateProfile = user.toObject();
   const matchedRoles = jobs.map((job) => {
-    // 50% Skills Compatibility
-    const matchedSkills = [];
-    const missingSkills = [];
-    let totalSkillWeight = 0;
-    let matchedSkillWeight = 0;
-
-    (job.requiredSkills || []).forEach((reqSkill) => {
-      const sName = (reqSkill.name || '').trim().toLowerCase();
-      const weight = reqSkill.weight || 1;
-      totalSkillWeight += weight;
-
-      const matched = candidateSkills.some(
-        (cSkill) =>
-          cSkill === sName || cSkill.includes(sName) || sName.includes(cSkill)
-      );
-
-      if (matched) {
-        matchedSkills.push(reqSkill.name);
-        matchedSkillWeight += weight;
-      } else {
-        missingSkills.push(reqSkill.name);
-      }
-    });
-
-    const skillsRatio =
-      totalSkillWeight > 0 ? matchedSkillWeight / totalSkillWeight : 0.7;
-    const skillsScore = Math.round(
-      Math.min(50, Math.max(15, skillsRatio * 50))
-    );
-
-    // 30% Experience Alignment
-    const expCount = user.experience?.length || 0;
-    const jobExpReq = job.experienceRequired || job.minExperienceYears || 0;
-    const isEntryOrIntern =
-      (job.jobType || '').toLowerCase().includes('intern') ||
-      (job.jobType || '').toLowerCase().includes('entry') ||
-      (job.jobType || '').toLowerCase().includes('trainee');
-
-    let experienceScore = 18;
-    if (isEntryOrIntern) {
-      experienceScore = expCount > 0 ? 28 : 24;
-    } else {
-      if (expCount >= jobExpReq && jobExpReq > 0) {
-        experienceScore = 30;
-      } else if (expCount > 0) {
-        experienceScore = 22;
-      } else {
-        experienceScore = 14;
-      }
-    }
-
-    // 20% Education Requirement
-    const candidateEdu = user.education || [];
-    let educationScore = 14;
-    if (candidateEdu.length > 0) {
-      const candidateField = (candidateEdu[0]?.field || '').toLowerCase();
-      const jobDept = (job.department || '').toLowerCase();
-      if (
-        candidateField.includes('computer') ||
-        candidateField.includes('software') ||
-        candidateField.includes('technology') ||
-        candidateField.includes('information') ||
-        jobDept.includes('information') ||
-        jobDept.includes('software')
-      ) {
-        educationScore = 20;
-      } else {
-        educationScore = 17;
-      }
-    }
-
-    const matchPercentage = Math.min(
-      98,
-      Math.max(40, skillsScore + experienceScore + educationScore)
-    );
+    const match = calculate503020Match(user, job);
 
     // Format salary display
     let salary = 'Competitive Market Salary';
@@ -1482,14 +1481,10 @@ export const getCandidateRoleMatches = asyncHandler(async (req, res) => {
         ? new Date(job.createdAt).toLocaleDateString()
         : 'Recently',
       createdAt: job.createdAt,
-      matchPercentage,
-      matchedSkills,
-      missingSkills,
-      breakdown: {
-        skillsScore,
-        experienceScore,
-        educationScore,
-      },
+      matchPercentage: match.matchPercentage,
+      matchedSkills: match.matchedSkills,
+      missingSkills: match.missingSkills,
+      breakdown: match.breakdown,
       isApplied,
       employer: {
         id: job.employer?._id,
@@ -1500,18 +1495,24 @@ export const getCandidateRoleMatches = asyncHandler(async (req, res) => {
   });
 
   // Sort strictly by highest compatibility first
-  matchedRoles.sort((a, b) => b.matchPercentage - a.matchPercentage);
+  matchedRoles.sort(
+    (a, b) => (b.matchPercentage ?? -1) - (a.matchPercentage ?? -1)
+  );
 
   // 4. Dynamic Skill Gap Roadmap
   // Aggregate missing skills across top 10 recommended roles
   const top10 = matchedRoles.slice(0, 10);
   const skillFrequency = {};
+  const skillDisplayNames = {};
   const skillRoleMap = {};
 
   top10.forEach((role) => {
     (role.missingSkills || []).forEach((skill) => {
-      const normalized = skill.trim();
+      const normalized = skill.trim().toLowerCase();
       skillFrequency[normalized] = (skillFrequency[normalized] || 0) + 1;
+      if (!skillDisplayNames[normalized]) {
+        skillDisplayNames[normalized] = skill.trim();
+      }
       if (!skillRoleMap[normalized]) {
         skillRoleMap[normalized] = [];
       }
@@ -1525,18 +1526,37 @@ export const getCandidateRoleMatches = asyncHandler(async (req, res) => {
     (a, b) => skillFrequency[b] - skillFrequency[a]
   );
 
-  const skillGaps = sortedMissingSkills.slice(0, 3).map((skillName, idx) => {
-    const count = skillFrequency[skillName];
-    const unlockedRoles = skillRoleMap[skillName] || [];
-    const impactBoost = Math.min(15, count * 3 + 4);
+  const jobsById = new Map(jobs.map((job) => [job._id.toString(), job]));
+  const skillGaps = sortedMissingSkills.slice(0, 3).map((skillKey, idx) => {
+    const skillName = skillDisplayNames[skillKey];
+    const count = skillFrequency[skillKey];
+    const unlockedRoles = skillRoleMap[skillKey] || [];
+    const affectedRoles = top10.filter((role) =>
+      role.missingSkills.some((skill) => skill.trim().toLowerCase() === skillKey)
+    );
+    const hypotheticalCandidate = {
+      ...candidateProfile,
+      skills: [...(candidateProfile.skills || []), { name: skillName }],
+    };
+    const impactPoints = Math.max(
+      0,
+      ...affectedRoles.map((role) => {
+        const job = jobsById.get(role.id.toString());
+        const projectedMatch = calculate503020Match(
+          hypotheticalCandidate,
+          job
+        ).matchPercentage;
+        return Math.max(0, (projectedMatch ?? role.matchPercentage) - role.matchPercentage);
+      })
+    );
 
     return {
       id: `gap-${idx + 1}`,
       skill: skillName,
-      impact: `+${impactBoost}% Match Boost`,
-      rolesUnlocked: `${count} Top Role${count > 1 ? 's' : ''} (${unlockedRoles.slice(0, 2).join(', ')})`,
-      category: user.department || 'Technology & Engineering',
-      resource: `Recommended: Practical ${skillName} Mastery & Architecture Guide`,
+      impact: `+${impactPoints} points on a relevant match`,
+      rolesUnlocked: `${count} relevant role${count > 1 ? 's' : ''} (${unlockedRoles.slice(0, 2).join(', ')})`,
+      category: user.department || '',
+      resource: 'Add this skill to your profile after gaining it to update your matches.',
     };
   });
 
@@ -1564,7 +1584,7 @@ export const getCandidateRoleMatches = asyncHandler(async (req, res) => {
           name: user.name,
           role: user.role,
           department: user.department,
-          skillsCount: candidateSkills.length,
+          skillsCount: candidateProfile.skills?.length || 0,
         },
       },
       'Candidate role matches and skill gap roadmap generated successfully'

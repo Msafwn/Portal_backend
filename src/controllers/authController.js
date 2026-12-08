@@ -5,6 +5,7 @@ import { ApiError } from '../utils/ApiError.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { sendOtpVerificationEmail } from '../utils/emailService.js';
+import { emitSessionRevokedToUser } from '../socket.js';
 
 const generateAccessAndRefreshToken = async (userId) => {
   try {
@@ -67,19 +68,22 @@ export const register = asyncHandler(async (req, res) => {
   }
 
   const validRoles = ['student', 'fresh_graduate', 'professional', 'employer'];
-  const userRole = role ? role.toLowerCase() : 'student';
+  const userRole = String(role || '').toLowerCase().trim();
   if (!validRoles.includes(userRole)) {
     throw new ApiError(
       400,
-      `Invalid role. Must be one of: ${validRoles.join(', ')}`
+      `A valid role is required. Choose one of: ${validRoles.join(', ')}`
     );
+  }
+  if (userRole !== 'employer' && !department?.trim()) {
+    throw new ApiError(400, 'Department is required for candidate accounts');
   }
 
   let formattedSkills = [];
   if (Array.isArray(skills)) {
     formattedSkills = skills.map((s) =>
       typeof s === 'string'
-        ? { name: s.trim().toLowerCase(), proficiency: 'Intermediate' }
+        ? { name: s.trim().toLowerCase() }
         : s
     );
   }
@@ -89,7 +93,7 @@ export const register = asyncHandler(async (req, res) => {
     email: email.toLowerCase().trim(),
     password,
     role: userRole,
-    department: department || 'Information Technology',
+    ...(department?.trim() && { department: department.trim() }),
     phone,
     location,
     headline,
@@ -149,6 +153,13 @@ export const login = asyncHandler(async (req, res) => {
   const isPasswordValid = await user.matchPassword(password);
   if (!isPasswordValid) {
     throw new ApiError(401, 'Invalid credentials!');
+  }
+
+  if (user.status === 'banned') {
+    throw new ApiError(
+      403,
+      'Your account has been suspended by an administrator. Please contact support.'
+    );
   }
 
   const { accessToken, refreshToken } = await generateAccessAndRefreshToken(
@@ -225,6 +236,13 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
       throw new ApiError(401, 'Invalid refresh token: User not found');
     }
 
+    if (user.status === 'banned') {
+      throw new ApiError(
+        403,
+        'Your account has been suspended by an administrator. Please contact support.'
+      );
+    }
+
     if ((decodedToken?.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
       throw new ApiError(401, 'Refresh token has been revoked');
     }
@@ -262,7 +280,10 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
         )
       );
   } catch (error) {
-    throw new ApiError(401, error?.message || 'Invalid refresh token');
+    if (error instanceof ApiError) {
+      throw error;
+    }
+      throw new ApiError(401, error?.message || 'Invalid refresh token');
   }
 });
 
@@ -289,6 +310,27 @@ export const updateProfile = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'User not found');
   }
 
+  if (req.body.email !== undefined) {
+    if (typeof req.body.email !== 'string') {
+      throw new ApiError(400, 'A valid email address is required');
+    }
+
+    const email = req.body.email.trim().toLowerCase();
+    if (!/^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})+$/.test(email)) {
+      throw new ApiError(400, 'A valid email address is required');
+    }
+
+    const emailInUse = await User.findOne({
+      email,
+      _id: { $ne: user._id },
+    });
+    if (emailInUse) {
+      throw new ApiError(409, 'This email address is already in use');
+    }
+
+    user.email = email;
+  }
+
   const allowedSimpleFields = [
     'name',
     'department',
@@ -297,7 +339,6 @@ export const updateProfile = asyncHandler(async (req, res) => {
     'headline',
     'bio',
     'avatar',
-    'companyProfile',
     'resumeUrl',
     'resumeFileName',
     'resumeFileSize',
@@ -310,14 +351,30 @@ export const updateProfile = asyncHandler(async (req, res) => {
     }
   });
 
+  if (req.body.companyProfile !== undefined) {
+    if (
+      !req.body.companyProfile ||
+      typeof req.body.companyProfile !== 'object' ||
+      Array.isArray(req.body.companyProfile)
+    ) {
+      throw new ApiError(400, 'Company profile must be an object');
+    }
+
+    const savedCompanyProfile = user.toObject().companyProfile || {};
+    user.companyProfile = {
+      ...savedCompanyProfile,
+      ...req.body.companyProfile,
+    };
+  }
+
   // Normalize skills whether passed as string array or object array
   if (req.body.skills !== undefined && Array.isArray(req.body.skills)) {
     user.skills = req.body.skills.map((s) =>
       typeof s === 'string'
-        ? { name: s.trim().toLowerCase(), proficiency: 'Intermediate' }
+        ? { name: s.trim().toLowerCase() }
         : {
             name: (s.name || '').trim().toLowerCase(),
-            proficiency: s.proficiency || 'Intermediate',
+            ...(s.proficiency && { proficiency: s.proficiency }),
             ...(s.skill && { skill: s.skill }),
           }
     );
@@ -329,7 +386,7 @@ export const updateProfile = asyncHandler(async (req, res) => {
       ...(edu._id && { _id: edu._id }),
       degree: edu.degree || '',
       institute: edu.institute || '',
-      field: edu.field || user.department || '',
+      field: edu.field || '',
       startYear:
         edu.startYear ||
         (edu.graduationYear ? Number(edu.graduationYear) - 4 : undefined),
@@ -343,7 +400,7 @@ export const updateProfile = asyncHandler(async (req, res) => {
           : '',
       gradeOrCgpa: edu.gradeOrCgpa || edu.cgpa || '',
       cgpa: edu.cgpa || edu.gradeOrCgpa || '',
-      status: edu.status || 'Completed',
+      status: edu.status || undefined,
     }));
   }
 
@@ -359,7 +416,7 @@ export const updateProfile = asyncHandler(async (req, res) => {
       startDate: exp.startDate || undefined,
       endDate: exp.endDate || undefined,
       current: exp.current || false,
-      description: exp.description || exp.duration || '',
+      description: exp.description || '',
       link: exp.link || '',
     }));
   }
@@ -406,7 +463,13 @@ export const updateUserByAdmin = asyncHandler(async (req, res) => {
     req.body;
   if (name !== undefined) user.name = name;
   if (role !== undefined) user.role = role;
-  if (status !== undefined) user.status = status;
+  if (status !== undefined) {
+    user.status = status;
+    if (status === 'banned') {
+      user.tokenVersion = (user.tokenVersion || 0) + 1;
+      user.refreshToken = undefined;
+    }
+  }
   if (department !== undefined) user.department = department;
   if (headline !== undefined) user.headline = headline;
   if (bio !== undefined) user.bio = bio;
@@ -414,6 +477,9 @@ export const updateUserByAdmin = asyncHandler(async (req, res) => {
   if (location !== undefined) user.location = location;
 
   await user.save();
+  if (status === 'banned') {
+    emitSessionRevokedToUser(user._id);
+  }
 
   const updatedUser = await User.findById(user._id).select(
     '-password -refreshToken'

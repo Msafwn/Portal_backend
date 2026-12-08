@@ -68,16 +68,13 @@ const jobSchema = new mongoose.Schema(
         'Part-Time',
         'Contract',
       ],
-      default: 'entry_level',
     },
     department: {
       type: String,
-      default: 'Information Technology',
       trim: true,
     },
     category: {
       type: String,
-      default: 'Software Development',
       trim: true,
     },
     requiredSkills: {
@@ -91,17 +88,14 @@ const jobSchema = new mongoose.Schema(
     },
     experienceRequired: {
       type: Number,
-      default: 0,
       min: 0,
     },
     minExperienceYears: {
       type: Number,
-      default: 0,
       min: 0,
     },
     educationRequirement: {
       type: String,
-      default: "Bachelor's Degree or Equivalent in Relevant Field",
       trim: true,
     },
     location: {
@@ -112,7 +106,6 @@ const jobSchema = new mongoose.Schema(
     workMode: {
       type: String,
       enum: ['On-site', 'Remote', 'Hybrid'],
-      default: 'On-site',
     },
     salaryRange: {
       min: { type: Number },
@@ -133,12 +126,6 @@ const jobSchema = new mongoose.Schema(
       enum: ['approved', 'pending', 'flagged', 'blocked'],
       default: 'approved',
     },
-    riskScore: {
-      type: Number,
-      default: 98,
-      min: 0,
-      max: 100,
-    },
     flagReason: {
       type: String,
       trim: true,
@@ -147,7 +134,6 @@ const jobSchema = new mongoose.Schema(
     discipline: {
       type: String,
       trim: true,
-      default: 'Computer Science & IT',
     },
     targetRole: {
       type: String,
@@ -157,11 +143,9 @@ const jobSchema = new mongoose.Schema(
     experienceLevel: {
       type: String,
       trim: true,
-      default: 'Fresh Graduate',
     },
     totalSeats: {
       type: Number,
-      default: 1,
       min: 1,
     },
     filledSeats: {

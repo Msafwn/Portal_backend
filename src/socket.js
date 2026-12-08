@@ -37,8 +37,7 @@ export const initSocket = (httpServer) => {
 
       const secret =
         process.env.ACCESS_TOKEN_SECRET ||
-        process.env.JWT_SECRET ||
-        'smart_career_access_token_secret_key_2026_fyp';
+        'access_secret_key';
 
       let decoded;
       try {
@@ -50,6 +49,10 @@ export const initSocket = (httpServer) => {
       const user = await User.findById(decoded._id || decoded.id).select('-password');
       if (!user) {
         return next(new Error('Authentication error: User not found in database'));
+      }
+
+      if (user.status === 'banned') {
+        return next(new Error('Authentication error: Account suspended.'));
       }
 
       // Token Revocation Check: Ensure tokenVersion matches
@@ -137,4 +140,19 @@ export const emitNotificationToRole = (role, notification) => {
   if (!io || !role) return;
   const targetRoom = `role:${role}`;
   io.to(targetRoom).emit('notification:new', notification);
+};
+
+export const emitSessionRevokedToUser = (userId) => {
+  if (!io || !userId) return;
+
+  const room = `user:${userId.toString()}`;
+  io.to(room).emit('auth:revoked', {
+    message:
+      'Your account has been suspended by an administrator. Please contact support.',
+  });
+
+  const disconnectTimer = setTimeout(() => {
+    io?.in(room).disconnectSockets(true);
+  }, 100);
+  disconnectTimer.unref?.();
 };

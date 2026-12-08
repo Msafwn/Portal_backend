@@ -12,7 +12,20 @@ import { asyncHandler } from '../utils/asyncHandler.js';
  * - Education Requirement: 20%
  */
 export const calculate503020Match = (candidate, job) => {
-  if (!candidate || !candidate.skills) {
+  if (!job) {
+    return {
+      matchPercentage: null,
+      matchedSkills: [],
+      missingSkills: [],
+      breakdown: {
+        skillsScore: 0,
+        experienceScore: 0,
+        educationScore: 0,
+      },
+    };
+  }
+
+  if (!candidate) {
     return {
       matchPercentage: null,
       matchedSkills: [],
@@ -60,23 +73,12 @@ export const calculate503020Match = (candidate, job) => {
   // 2. Experience Alignment (30 Points)
   const candidateExpCount = candidate.experience?.length || 0;
   const jobExpRequired = job.experienceRequired || job.minExperienceYears || 0;
-  const isEntryLevelOrIntern =
-    (job.jobType || '').toLowerCase().includes('intern') ||
-    (job.jobType || '').toLowerCase().includes('entry') ||
-    (job.jobType || '').toLowerCase().includes('trainee');
-
-  let experienceScore = 0;
-  if (isEntryLevelOrIntern) {
-    experienceScore = candidateExpCount > 0 ? 30 : 20;
-  } else {
-    if (candidateExpCount >= jobExpRequired && jobExpRequired > 0) {
-      experienceScore = 30;
-    } else if (candidateExpCount > 0) {
-      experienceScore = Math.round((candidateExpCount / (jobExpRequired || 1)) * 30);
-    } else {
-      experienceScore = 0;
-    }
-  }
+  const experienceScore =
+    jobExpRequired <= 0
+      ? 30
+      : Math.round(
+          Math.min(1, candidateExpCount / jobExpRequired) * 30
+        );
 
   // 3. Education Requirement (20 Points)
   const candidateEdu = candidate.education || [];
@@ -122,8 +124,11 @@ export const calculate503020Match = (candidate, job) => {
  * Helper: Format Salary String for Client
  */
 const formatSalaryDisplay = (salaryRange) => {
-  if (!salaryRange || (!salaryRange.min && !salaryRange.max)) {
-    return 'Competitive Market Salary';
+  if (!salaryRange) {
+    return 'Not specified';
+  }
+  if (!salaryRange.min && !salaryRange.max) {
+    return salaryRange.isNegotiable ? 'Negotiable' : 'Not specified';
   }
   const curr = salaryRange.currency || 'PKR';
   if (salaryRange.min && salaryRange.max) {
@@ -146,6 +151,8 @@ export const getJobs = asyncHandler(async (req, res) => {
     category,
     department,
     jobType,
+    roleTarget,
+    targetRole,
     workMode,
     location,
     status = 'Open',
@@ -257,7 +264,7 @@ export const getJobs = asyncHandler(async (req, res) => {
       applicantsCount: job.applicantsCount || 0,
       postedTime: job.createdAt
         ? new Date(job.createdAt).toLocaleDateString()
-        : 'Recently',
+        : '',
       createdAt: job.createdAt,
       deadline: job.deadline,
       matchPercentage: matchAnalysis.matchPercentage,
@@ -337,7 +344,7 @@ export const getJobById = asyncHandler(async (req, res) => {
   // Fetch up to 3 similar jobs from same department
   const similarJobsRaw = await Job.find({
     _id: { $ne: job._id },
-    status: 'Open',
+    status: status === 'Draft' ? 'Draft' : 'Open',
     $or: [{ department: job.department }, { category: job.category }],
   })
     .limit(3)
@@ -419,24 +426,25 @@ export const createJob = asyncHandler(async (req, res) => {
     company,
     description,
     overview,
-    department = 'Information Technology',
-    category = 'Software Development',
+    department,
+    category,
     jobType,
     employmentType,
     roleTarget,
     location,
-    workMode = 'On-site',
+    workMode,
     requiredSkills,
     skillsRequired,
     skills,
-    experienceRequired = 0,
-    educationRequirement = "Bachelor's Degree in Relevant Discipline",
+    experienceRequired,
+    educationRequirement,
     qualifications,
     requirements,
     perks,
+    status,
     salaryRange,
     salary,
-    totalSeats = 1,
+    totalSeats,
     deadline,
   } = req.body;
 
@@ -495,9 +503,9 @@ export const createJob = asyncHandler(async (req, res) => {
     company ||
     req.user.companyProfile?.companyName ||
     req.user.companyName ||
-    req.user.name ||
-    'Hiring Enterprise';
-  const finalJobType = jobType || employmentType || roleTarget || 'Full-Time';
+    '';
+  const finalJobType = jobType || employmentType;
+  const finalCategory = category || department;
   const normalizedWorkMode =
     typeof workMode === 'string' && workMode.toLowerCase().replace(/[-\s]/g, '') === 'onsite'
       ? 'On-site'
@@ -505,12 +513,29 @@ export const createJob = asyncHandler(async (req, res) => {
       ? 'Remote'
       : typeof workMode === 'string' && workMode.toLowerCase() === 'hybrid'
       ? 'Hybrid'
-      : 'On-site';
-  const finalDescription = (
-    description ||
-    overview ||
-    `${title} position at ${companyName}`
-  ).trim();
+      : '';
+  if (!companyName.trim()) {
+    throw new ApiError(400, 'Company name is required');
+  }
+  if (!department?.trim()) {
+    throw new ApiError(400, 'Department is required');
+  }
+  if (!finalJobType) {
+    throw new ApiError(400, 'Employment type is required');
+  }
+  if (!normalizedWorkMode) {
+    throw new ApiError(400, 'A valid work mode is required');
+  }
+  const experienceValue = String(experienceRequired ?? '').trim();
+  if (!/^\d+\+?$/.test(experienceValue)) {
+    throw new ApiError(400, 'Minimum professional experience is required');
+  }
+  const parsedExperienceRequired = Number.parseInt(experienceValue, 10);
+  const parsedTotalSeats = Number(totalSeats);
+  if (!Number.isInteger(parsedTotalSeats) || parsedTotalSeats < 1 || parsedTotalSeats > 100) {
+    throw new ApiError(400, 'Total seats must be an integer between 1 and 100');
+  }
+  const finalDescription = (description || overview).trim();
 
   const job = await Job.create({
     title: title.trim(),
@@ -519,21 +544,25 @@ export const createJob = asyncHandler(async (req, res) => {
     description: finalDescription,
     overview: (overview || finalDescription).trim(),
     department: department.trim(),
-    category: category.trim(),
+    discipline: department.trim(),
+    category: finalCategory.trim(),
     jobType: finalJobType,
+    targetRole: roleTarget || '',
+    experienceLevel: roleTarget || '',
     location: location.trim(),
     workMode: normalizedWorkMode,
     requiredSkills: formattedSkills,
-    experienceRequired: Number(experienceRequired) || 0,
-    educationRequirement: (qualifications || educationRequirement).trim(),
-    qualifications: (qualifications || educationRequirement).trim(),
+    experienceRequired: parsedExperienceRequired,
+    minExperienceYears: parsedExperienceRequired,
+    educationRequirement: (qualifications || educationRequirement || '').trim(),
+    qualifications: (qualifications || educationRequirement || '').trim(),
     requirements: Array.isArray(requirements) ? requirements : [],
     perks: Array.isArray(perks) ? perks : [],
-    totalSeats: Number(totalSeats) || 1,
+    totalSeats: parsedTotalSeats,
     filledSeats: 0,
-    salaryRange: parsedSalaryRange || { currency: 'PKR', isNegotiable: true },
+    salaryRange: parsedSalaryRange,
     deadline: deadline ? new Date(deadline) : undefined,
-    status: 'Open',
+    status: status === 'Draft' ? 'Draft' : 'Open',
     applicantsCount: 0,
   });
 
@@ -543,7 +572,9 @@ export const createJob = asyncHandler(async (req, res) => {
       new ApiResponse(
         201,
         job,
-        'Job vacancy created and published successfully!'
+        job.status === 'Draft'
+          ? 'Job draft saved successfully'
+          : 'Job vacancy created and published successfully!'
       )
     );
 });
@@ -554,71 +585,61 @@ export const createJob = asyncHandler(async (req, res) => {
  */
 export const generateJobDescriptionAi = asyncHandler(async (req, res) => {
   const { title, department, targetRole, skills, companyName } = req.body;
-
+  const pythonUrl = process.env.PYTHON_AI_URL || 'http://127.0.0.1:8000';
+  if (typeof title !== 'string' || title.trim().length < 2) {
+    throw new ApiError(400, 'Job title is required to generate a description');
+  }
+  if (typeof department !== 'string' || department.trim().length < 2) {
+    throw new ApiError(400, 'Department is required to generate a description');
+  }
+  let response;
   try {
-    const pythonUrl = process.env.PYTHON_AI_URL || 'http://127.0.0.1:8000';
-    const response = await fetch(`${pythonUrl}/api/jobs/generate-description`, {
+    response = await fetch(`${pythonUrl}/api/jobs/generate-description`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        title: title || 'Software Engineer',
-        department: department || 'Computer Science & IT',
-        target_role: targetRole || 'fresh_graduate',
+        title: title.trim(),
+        department: department.trim(),
+        target_role: targetRole || null,
         skills: Array.isArray(skills) ? skills : [],
         company_name:
           companyName ||
           req.user?.companyProfile?.companyName ||
           req.user?.companyName ||
-          req.user?.name ||
-          'TechLogix Global',
+          '',
       }),
     });
-
-    if (response.ok) {
-      const data = await response.json();
-      return res
-        .status(200)
-        .json(
-          new ApiResponse(
-            200,
-            data,
-            'AI Job Description generated successfully!'
-          )
-        );
-    }
   } catch (err) {
     console.warn('Python AI service note:', err.message);
+    throw new ApiError(
+      503,
+      'AI description service is unavailable. Ensure the Python AI service is running.'
+    );
   }
 
-  // Fast Fallback
-  return res.status(200).json(
-    new ApiResponse(
-      200,
-      {
-        title: title || 'Software Engineer',
-        department: department || 'Computer Science & IT',
-        overview: `We are looking for an ambitious ${title || 'Software Engineer'} to join our high-impact team at ${companyName || 'TechLogix Global'}.`,
-        responsibilities: [
-          'Architect and deliver production-grade software features adhering to best practices.',
-          'Collaborate closely with cross-functional product and engineering leads.',
-          'Author unit and integration tests to ensure reliable platform performance.',
-          'Troubleshoot edge cases and optimize continuous delivery pipelines.',
-        ],
-        qualifications:
-          "Bachelor's degree in relevant discipline or demonstrable project portfolio.",
-        suggestedSkills: ['React.js', 'Node.js', 'Python', 'Docker', 'SQL'],
-        salaryGuidance:
-          'PKR 90,000 - 150,000 / month based on technical background',
-        perks: [
-          'Flexible Hybrid / Remote Schedule',
-          'Comprehensive Health & OPD Insurance',
-          'Annual Performance Bonus & Appraisal',
-          'Paid Certifications & Professional Upskilling',
-        ],
-      },
-      'Template generated (fallback mode)'
-    )
-  );
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new ApiError(502, 'AI description service returned an invalid response.');
+  }
+
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      data?.detail || data?.message || 'AI could not generate the job description.'
+    );
+  }
+
+  return res
+    .status(200)
+    .json(
+      new ApiResponse(
+        200,
+        data,
+        'AI Job Description generated successfully!'
+      )
+    );
 });
 
 /**
@@ -648,6 +669,8 @@ export const updateJob = asyncHandler(async (req, res) => {
     department,
     category,
     jobType,
+    roleTarget,
+    targetRole,
     location,
     workMode,
     requiredSkills,
@@ -668,14 +691,43 @@ export const updateJob = asyncHandler(async (req, res) => {
   if (company) job.company = company.trim();
   if (description) job.description = description.trim();
   if (overview) job.overview = overview.trim();
-  if (department) job.department = department.trim();
+  if (department) {
+    job.department = department.trim();
+    job.discipline = department.trim();
+  }
   if (category) job.category = category.trim();
   if (jobType) job.jobType = jobType;
+  if (roleTarget !== undefined || targetRole !== undefined) {
+    const selectedRole = targetRole ?? roleTarget;
+    job.targetRole = selectedRole;
+    job.experienceLevel = selectedRole;
+  }
   if (location) job.location = location.trim();
   if (workMode) job.workMode = workMode;
-  if (totalSeats !== undefined) job.totalSeats = Number(totalSeats) || 1;
-  if (experienceRequired !== undefined)
-    job.experienceRequired = Number(experienceRequired);
+  if (totalSeats !== undefined) {
+    const parsedTotalSeats = Number(totalSeats);
+    const minimumSeats = Math.max(1, Number(job.filledSeats) || 0);
+    if (
+      !Number.isInteger(parsedTotalSeats) ||
+      parsedTotalSeats < minimumSeats ||
+      parsedTotalSeats > 100
+    ) {
+      throw new ApiError(
+        400,
+        `Total seats must be an integer between ${minimumSeats} and 100`
+      );
+    }
+    job.totalSeats = parsedTotalSeats;
+  }
+  if (experienceRequired !== undefined) {
+    const experienceValue = String(experienceRequired).trim();
+    if (!/^\d+\+?$/.test(experienceValue)) {
+      throw new ApiError(400, 'Minimum professional experience must be a whole number');
+    }
+    const parsedExperienceRequired = Number.parseInt(experienceValue, 10);
+    job.experienceRequired = parsedExperienceRequired;
+    job.minExperienceYears = parsedExperienceRequired;
+  }
   if (educationRequirement)
     job.educationRequirement = educationRequirement.trim();
   if (qualifications) job.qualifications = qualifications.trim();
@@ -773,13 +825,13 @@ export const getEmployerMyJobs = asyncHandler(async (req, res) => {
     company: job.company,
     department: job.department,
     jobType: job.jobType,
-    roleTarget: job.jobType,
+    roleTarget: job.targetRole || '',
     location: job.location,
     workMode: job.workMode,
     status: job.status === 'Open' ? 'Active' : job.status,
-    totalSeats: job.totalSeats || 2,
-    filledSeats: job.filledSeats || 0,
-    applicantsCount: job.applicantsCount || 0,
+    totalSeats: job.totalSeats ?? 0,
+    filledSeats: job.filledSeats ?? 0,
+    applicantsCount: job.applicantsCount ?? 0,
     salary: formatSalaryDisplay(job.salaryRange),
     salaryRange: job.salaryRange,
     skillsRequired: (job.requiredSkills || []).map((s) => s.name),
@@ -790,7 +842,7 @@ export const getEmployerMyJobs = asyncHandler(async (req, res) => {
     perks: job.perks || [],
     postedDate: job.createdAt
       ? new Date(job.createdAt).toLocaleDateString()
-      : 'Recently',
+      : '',
     createdAt: job.createdAt,
     deadline: job.deadline,
   }));
@@ -852,179 +904,6 @@ export const getJobFiltersMeta = asyncHandler(async (req, res) => {
 // ADMIN JOB MODERATION & FRAUD SENTINEL CONTROLLERS
 // ==============================================================
 
-const DEFAULT_ADMIN_JOBS_SEED = [
-  {
-    title: 'Associate AI / NLP Research Engineer',
-    company: 'TechLogix Global Solutions',
-    discipline: 'Computer Science & IT',
-    targetRole: 'AI / Machine Learning Engineer',
-    location: 'Lahore, Pakistan (Hybrid)',
-    jobType: 'Full-time',
-    experienceLevel: 'Entry-Level (0-2 yrs)',
-    workMode: 'Hybrid',
-    department: 'Computer Science & IT',
-    category: 'AI & Data Science',
-    salaryRange: {
-      min: 140000,
-      max: 180000,
-      currency: 'PKR',
-      isNegotiable: false,
-    },
-    totalSeats: 3,
-    moderationStatus: 'approved',
-    riskScore: 98,
-    status: 'Open',
-    description:
-      'Looking for an ambitious Associate AI/NLP Engineer to develop transformer-based embeddings, fine-tune LLMs, and optimize real-time inference pipelines.',
-    requirements: [
-      'BS in Computer Science, Software Engineering, or Artificial Intelligence',
-      'Strong proficiency in Python, PyTorch, Hugging Face Transformers, and Vector DBs',
-      'Understanding of cosine similarity, semantic search, and prompt engineering',
-    ],
-    requiredSkills: [
-      { name: 'python', weight: 3, mandatory: true },
-      { name: 'pytorch', weight: 3, mandatory: true },
-      { name: 'fastapi', weight: 2, mandatory: false },
-      { name: 'nlp', weight: 3, mandatory: true },
-      { name: 'docker', weight: 1, mandatory: false },
-    ],
-  },
-  {
-    title: 'Resident Medical Officer (ICU / Emergency)',
-    company: 'Shifa International Hospitals Ltd',
-    discipline: 'Medical & Healthcare',
-    targetRole: 'Medical Officer / General Physician',
-    location: 'Islamabad, Pakistan (On-site)',
-    jobType: 'Full-time',
-    experienceLevel: 'Mid-Level (2-4 yrs)',
-    workMode: 'On-site',
-    department: 'Medical & Healthcare',
-    category: 'Clinical Medicine',
-    salaryRange: {
-      min: 160000,
-      max: 220000,
-      currency: 'PKR',
-      isNegotiable: false,
-    },
-    totalSeats: 4,
-    moderationStatus: 'approved',
-    riskScore: 99,
-    status: 'Open',
-    description:
-      'Seeking certified Resident Medical Officers for inpatient emergency triage, critical care patient management, and diagnostic monitoring in our tertiary care facility.',
-    requirements: [
-      'MBBS degree with valid PMC / PMDC permanent license registration',
-      'Completed 1-year mandatory house job (6 months Medicine & Allied, 6 months Surgery)',
-      'ACLS / BLS certifications preferred',
-    ],
-    requiredSkills: [
-      { name: 'emergency triage', weight: 3, mandatory: true },
-      { name: 'critical care', weight: 3, mandatory: true },
-      { name: 'patient diagnosis', weight: 2, mandatory: true },
-    ],
-  },
-  {
-    title: 'Graduate Trainee Engineer (Structural Design)',
-    company: 'Descon Engineering Limited',
-    discipline: 'Engineering & Construction',
-    targetRole: 'Structural Engineer',
-    location: 'Lahore, Pakistan (On-site)',
-    jobType: 'Full-time',
-    experienceLevel: 'Fresh Graduate',
-    workMode: 'On-site',
-    department: 'Engineering & Construction',
-    category: 'Civil Engineering',
-    salaryRange: {
-      min: 85000,
-      max: 110000,
-      currency: 'PKR',
-      isNegotiable: true,
-    },
-    totalSeats: 6,
-    moderationStatus: 'approved',
-    riskScore: 96,
-    status: 'Open',
-    description:
-      'Structured 12-month engineering graduate trainee program covering industrial civil foundations, seismic calculations, ETABS modeling, and on-site inspection.',
-    requirements: [
-      'BSc / BE in Civil or Structural Engineering from HEC & PEC accredited institution',
-      'Minimum CGPA 3.0 / 4.0 or equivalent academic distinction',
-      'Hands-on familiarity with ETABS, SAP2000, AutoCAD, and Primavera P6',
-    ],
-    requiredSkills: [
-      { name: 'etabs', weight: 3, mandatory: true },
-      { name: 'autocad', weight: 2, mandatory: true },
-      { name: 'sap2000', weight: 2, mandatory: false },
-    ],
-  },
-  {
-    title: 'Management Trainee Officer (Islamic Banking & Risk)',
-    company: 'Habib Bank Limited (HBL)',
-    discipline: 'Business & Finance',
-    targetRole: 'Financial Analyst / Risk Associate',
-    location: 'Karachi & Lahore (On-site)',
-    jobType: 'Full-time',
-    experienceLevel: 'Fresh Graduate',
-    workMode: 'On-site',
-    department: 'Business & Finance',
-    category: 'Commercial Banking',
-    salaryRange: {
-      min: 90000,
-      max: 120000,
-      currency: 'PKR',
-      isNegotiable: false,
-    },
-    totalSeats: 5,
-    moderationStatus: 'approved',
-    riskScore: 97,
-    status: 'Open',
-    description:
-      'Premier banking leadership development program rotating across corporate credit appraisal, treasury risk management, and Islamic financial products.',
-    requirements: [
-      'BBA / BS Accounting & Finance / MBA from recognized business university',
-      'Solid command over financial modeling, DCF valuation, and Excel macros',
-    ],
-    requiredSkills: [
-      { name: 'financial modeling', weight: 3, mandatory: true },
-      { name: 'risk analysis', weight: 3, mandatory: true },
-      { name: 'excel', weight: 2, mandatory: true },
-    ],
-  },
-  {
-    title: 'Full Stack MERN Developer',
-    company: 'Systems Limited',
-    discipline: 'Computer Science & IT',
-    targetRole: 'Full Stack Developer',
-    location: 'Lahore, Pakistan (Hybrid)',
-    jobType: 'Full-time',
-    experienceLevel: 'Mid-Level (1-3 yrs)',
-    workMode: 'Hybrid',
-    department: 'Computer Science & IT',
-    category: 'Software Development',
-    salaryRange: {
-      min: 120000,
-      max: 175000,
-      currency: 'PKR',
-      isNegotiable: true,
-    },
-    totalSeats: 4,
-    moderationStatus: 'approved',
-    riskScore: 98,
-    status: 'Open',
-    description:
-      'Looking for experienced MERN stack developers to architect robust microservices in Node.js and dynamic responsive client portals in React.',
-    requirements: [
-      'BS in Computer Science or Software Engineering',
-      'Hands-on experience with MongoDB, Express.js, React, Node.js, and Docker',
-    ],
-    requiredSkills: [
-      { name: 'react', weight: 3, mandatory: true },
-      { name: 'node.js', weight: 3, mandatory: true },
-      { name: 'mongodb', weight: 2, mandatory: true },
-      { name: 'javascript', weight: 2, mandatory: true },
-    ],
-  },
-];
 
 /**
  * @route   GET /api/jobs/admin/all
@@ -1032,39 +911,10 @@ const DEFAULT_ADMIN_JOBS_SEED = [
  * @access  Private (Admin / Super Admin)
  */
 export const getAllJobsAdmin = asyncHandler(async (req, res) => {
-  let jobs = await Job.find({})
+  const jobs = await Job.find({})
     .populate('employer', 'name email companyProfile avatar location')
     .sort({ createdAt: -1 })
     .lean();
-
-  // If no jobs exist yet in database, bootstrap default standard vacancies
-  if (!jobs || jobs.length === 0) {
-    try {
-      const employers = await User.find({ role: 'employer' }).lean();
-      const defaultEmpId =
-        employers.length > 0
-          ? employers[0]._id
-          : (await User.findOne({ role: 'admin' }))?._id;
-
-      for (let i = 0; i < DEFAULT_ADMIN_JOBS_SEED.length; i++) {
-        const item = DEFAULT_ADMIN_JOBS_SEED[i];
-        const assignedEmp =
-          employers[i % (employers.length || 1)]?._id || defaultEmpId;
-        await Job.create({
-          ...item,
-          employer: assignedEmp,
-          deadline: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-        });
-      }
-
-      jobs = await Job.find({})
-        .populate('employer', 'name email companyProfile avatar location')
-        .sort({ createdAt: -1 })
-        .lean();
-    } catch (seedErr) {
-      console.warn('Job bootstrap note:', seedErr.message);
-    }
-  }
 
   // Aggregate live application counts per job in one batch query
   const jobIds = jobs.map((j) => j._id);
@@ -1085,39 +935,40 @@ export const getAllJobsAdmin = asyncHandler(async (req, res) => {
         ? appCountMap[j._id.toString()]
         : j.applicantsCount || 0;
 
-    const salaryStr = j.salaryRange?.min
-      ? `${j.salaryRange.currency || 'PKR'} ${Number(j.salaryRange.min).toLocaleString()} - ${Number(j.salaryRange.max || j.salaryRange.min * 1.3).toLocaleString()} / mo`
-      : 'PKR 100,000 - 150,000 / mo';
+    const salaryRange = j.salaryRange || {};
+    const salaryValues = [];
+    if (salaryRange.min != null) salaryValues.push(Number(salaryRange.min).toLocaleString());
+    if (salaryRange.max != null) salaryValues.push(Number(salaryRange.max).toLocaleString());
+    const salaryStr = salaryValues.length
+      ? `${salaryRange.currency || ''} ${salaryValues.join(' - ')}`.trim()
+      : 'Not specified';
+    const company = cp.companyName || j.company || '';
 
     return {
       id: j._id.toString(),
       _id: j._id.toString(),
       title: j.title,
-      company: cp.companyName || j.company || 'Corporate Enterprise',
+      company,
       companyLogo:
         cp.logo ||
         j.employer?.avatar ||
-        `https://ui-avatars.com/api/?name=${encodeURIComponent(cp.companyName || j.company || 'Job')}&background=0284c7&color=fff`,
-      companyId: j.employer?._id ? j.employer._id.toString() : 'emp-general',
-      discipline: j.discipline || j.department || 'Computer Science & IT',
-      targetRole: j.targetRole || j.title,
-      location: j.location || 'Lahore, Pakistan (Hybrid)',
-      jobType: j.jobType || 'Full-time',
+        (company
+          ? `https://ui-avatars.com/api/?name=${encodeURIComponent(company)}&background=0284c7&color=fff`
+          : ''),
+      companyId: j.employer?._id ? j.employer._id.toString() : '',
+      discipline: j.discipline || j.department || '',
+      targetRole: j.targetRole || '',
+      location: j.location || '',
+      jobType: j.jobType || '',
       experienceLevel:
         j.experienceLevel ||
-        (j.minExperienceYears
+        (j.minExperienceYears > 0
           ? `${j.minExperienceYears}+ yrs`
-          : 'Fresh Graduate'),
+          : ''),
       salary: salaryStr,
-      vacancies: j.totalSeats || 1,
+      vacancies: j.totalSeats ?? 0,
       applicantsCount: count,
-      moderationStatus: j.moderationStatus || 'approved',
-      riskScore:
-        j.riskScore !== undefined
-          ? j.riskScore
-          : j.moderationStatus === 'flagged'
-            ? 32
-            : 98,
+      moderationStatus: j.moderationStatus || 'pending',
       flagReason: j.flagReason || '',
       postedDate: j.createdAt
         ? new Date(j.createdAt).toLocaleDateString('en-US', {
@@ -1125,19 +976,21 @@ export const getAllJobsAdmin = asyncHandler(async (req, res) => {
             day: 'numeric',
             year: 'numeric',
           })
-        : 'Recent',
+        : '',
       deadline: j.deadline
         ? new Date(j.deadline).toLocaleDateString('en-US', {
             month: 'short',
             day: 'numeric',
             year: 'numeric',
           })
-        : 'Open',
+        : '',
       description: j.description || '',
       requirements:
         Array.isArray(j.requirements) && j.requirements.length > 0
           ? j.requirements
-          : [j.educationRequirement || 'Relevant degree'],
+          : j.educationRequirement
+            ? [j.educationRequirement]
+            : [],
       skills: (j.requiredSkills || []).map((s) => s.name || s),
     };
   });
@@ -1219,7 +1072,7 @@ export const getJobByIdAdmin = asyncHandler(async (req, res) => {
  */
 export const updateJobModerationStatusAdmin = asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const { moderationStatus, flagReason = '', riskScore } = req.body;
+  const { moderationStatus, flagReason = '' } = req.body;
 
   if (
     !['approved', 'pending', 'flagged', 'blocked'].includes(moderationStatus)
@@ -1232,14 +1085,6 @@ export const updateJobModerationStatusAdmin = asyncHandler(async (req, res) => {
     flagReason: moderationStatus === 'approved' ? '' : flagReason,
     status: moderationStatus === 'blocked' ? 'Closed' : 'Open',
   };
-
-  if (riskScore !== undefined) {
-    updateFields.riskScore = riskScore;
-  } else if (moderationStatus === 'flagged') {
-    updateFields.riskScore = 32;
-  } else if (moderationStatus === 'approved') {
-    updateFields.riskScore = 98;
-  }
 
   const updatedJob = await Job.findByIdAndUpdate(
     id,
@@ -1286,9 +1131,6 @@ export const bulkUpdateJobModerationStatusAdmin = asyncHandler(
       flagReason: moderationStatus === 'approved' ? '' : flagReason,
       status: moderationStatus === 'blocked' ? 'Closed' : 'Open',
     };
-
-    if (moderationStatus === 'flagged') updateFields.riskScore = 35;
-    if (moderationStatus === 'approved') updateFields.riskScore = 98;
 
     const result = await Job.updateMany(
       { _id: { $in: ids } },

@@ -69,8 +69,7 @@ jspm_packages/
 # Windows thumbnail cache
 Thumbs.db
 
-# n8n & local databases
-n8n_data/
+# Local databases
 *.sqlite
 *.sqlite3
 *.db

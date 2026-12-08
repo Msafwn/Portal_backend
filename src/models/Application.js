@@ -48,6 +48,16 @@ const applicationSchema = new mongoose.Schema(
     resumeUrl: {
       type: String,
     },
+    resumeCloudinaryPublicId: {
+      type: String,
+      default: '',
+      select: false,
+    },
+    resumeFileName: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     employerNotes: {
       type: String,
       trim: true,

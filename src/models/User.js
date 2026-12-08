@@ -17,7 +17,6 @@ const skillItemSchema = new mongoose.Schema(
     proficiency: {
       type: String,
       enum: ['Beginner', 'Intermediate', 'Expert'],
-      default: 'Intermediate',
     },
   },
   { _id: false }
@@ -33,7 +32,7 @@ const educationItemSchema = new mongoose.Schema(
     graduationYear: { type: String, trim: true },
     gradeOrCgpa: { type: String, trim: true },
     cgpa: { type: String, trim: true },
-    status: { type: String, trim: true, default: 'Completed' },
+    status: { type: String, trim: true },
   },
   { _id: true }
 );
@@ -94,6 +93,7 @@ const userSchema = new mongoose.Schema(
     },
     role: {
       type: String,
+      required: true,
       enum: [
         'student',
         'fresh_graduate',
@@ -101,8 +101,9 @@ const userSchema = new mongoose.Schema(
         'professional',
         'employer',
         'admin',
+        'super_admin',
+        'sub_admin',
       ],
-      default: 'fresh_graduate',
     },
     status: {
       type: String,
@@ -120,7 +121,6 @@ const userSchema = new mongoose.Schema(
     },
     department: {
       type: String,
-      default: 'Information Technology',
       trim: true,
     },
     phone: {
@@ -151,6 +151,11 @@ const userSchema = new mongoose.Schema(
     resumeUrl: {
       type: String,
       default: '',
+    },
+    resumeCloudinaryPublicId: {
+      type: String,
+      default: '',
+      select: false,
     },
     resumeFileName: {
       type: String,

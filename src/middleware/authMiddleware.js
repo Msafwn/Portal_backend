@@ -27,6 +27,13 @@ export const protect = asyncHandler(async (req, res, next) => {
       throw new ApiError(401, 'Invalid access token: User not found');
     }
 
+    if (user.status === 'banned') {
+      throw new ApiError(
+        403,
+        'Your account has been suspended by an administrator. Please contact support.'
+      );
+    }
+
     if ((decoded?.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
       throw new ApiError(401, 'Session has been revoked: Please log in again');
     }
@@ -34,6 +41,9 @@ export const protect = asyncHandler(async (req, res, next) => {
     req.user = user;
     next();
   } catch (error) {
+    if (error instanceof ApiError) {
+      throw error;
+    }
     throw new ApiError(
       401,
       error?.message || 'Invalid or expired access token'
@@ -73,7 +83,11 @@ export const optionalProtect = asyncHandler(async (req, res, next) => {
     const user = await User.findById(decoded?.id).select(
       '-password -refreshToken'
     );
-    if (user && (decoded?.tokenVersion ?? 0) === (user.tokenVersion ?? 0)) {
+    if (
+      user &&
+      user.status !== 'banned' &&
+      (decoded?.tokenVersion ?? 0) === (user.tokenVersion ?? 0)
+    ) {
       req.user = user;
     }
   } catch (error) {

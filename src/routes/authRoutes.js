@@ -12,18 +12,20 @@ import {
   verifyOtp,
 } from '../controllers/authController.js';
 import { protect, authorizeRoles } from '../middleware/authMiddleware.js';
+import { authCooldown, authLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
 router.post('/register', register);
-router.post('/login', login);
+router.post('/login', authCooldown, authLimiter, login);
 router.post('/send-otp', sendOtp);
 router.post('/verify-otp', verifyOtp);
 router.post('/refresh-token', refreshAccessToken);
 router.get('/csrf-token', (req, res) => {
+  res.set('Cache-Control', 'no-store');
   res.status(200).json({
     success: true,
-    csrfToken: req.cookies?.['XSRF-TOKEN'] || null,
+    csrfToken: res.locals.csrfToken,
   });
 });
 router.get('/me', protect, getMe);

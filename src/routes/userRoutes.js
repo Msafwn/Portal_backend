@@ -30,6 +30,9 @@ import {
   getAdminAuditAndSecurityLogs,
   resolveSecurityAlertAdmin,
   blockIpAddressAdmin,
+  getSubAdminsAdmin,
+  createSubAdminAdmin,
+  updateSubAdminStatusAdmin,
 } from '../controllers/userController.js';
 import { protect, authorizeRoles } from '../middleware/authMiddleware.js';
 
@@ -62,6 +65,25 @@ router.post('/resume', protect, updateResume);
 // ===================================
 // ADMIN MANAGEMENT ROUTES
 // ===================================
+router.get(
+  '/admin/sub-admins',
+  protect,
+  authorizeRoles('admin', 'super_admin'),
+  getSubAdminsAdmin
+);
+router.post(
+  '/admin/sub-admins',
+  protect,
+  authorizeRoles('admin', 'super_admin'),
+  createSubAdminAdmin
+);
+router.put(
+  '/admin/sub-admins/:id/status',
+  protect,
+  authorizeRoles('admin', 'super_admin'),
+  updateSubAdminStatusAdmin
+);
+
 // Executive Dashboard Analytics Route
 router.get(
   '/admin/dashboard',

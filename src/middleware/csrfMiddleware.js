@@ -5,7 +5,7 @@ const SAFE_METHODS = ['GET', 'HEAD', 'OPTIONS'];
 
 /**
  * Enterprise Double-Submit Cookie CSRF/XSRF Protection Middleware
- * Compatible with Axios xsrfCookieName ('XSRF-TOKEN') & xsrfHeaderName ('X-XSRF-TOKEN')
+ * Compatible with the XSRF-TOKEN cookie and X-XSRF-TOKEN request header.
  */
 export const csrfProtection = (req, res, next) => {
   // 1. Ensure client has an XSRF-TOKEN cookie available for Axios to read
@@ -14,12 +14,13 @@ export const csrfProtection = (req, res, next) => {
   if (!csrfCookie) {
     csrfCookie = crypto.randomBytes(24).toString('hex');
     res.cookie('XSRF-TOKEN', csrfCookie, {
-      httpOnly: false, // MUST be false so Axios can read it from document.cookie
+      httpOnly: false,
       secure: process.env.NODE_ENV === 'production',
       sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
       path: '/',
     });
   }
+  res.locals.csrfToken = csrfCookie;
 
   // 2. Safe read-only HTTP methods do not alter state, so proceed
   if (SAFE_METHODS.includes(req.method)) {

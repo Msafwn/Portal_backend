@@ -1,19 +1,80 @@
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import SecurityAlert from '../models/SecurityAlert.js';
+
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_COOLDOWN_MS = 30 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 10;
+const authCooldowns = new Map();
+let lastCooldownCleanup = 0;
+
+const getClientKey = (req) => {
+  const ip = req.ip || req.socket?.remoteAddress;
+  return ip ? ipKeyGenerator(ip) : 'unknown';
+};
+
+const respondWithAuthCooldown = (res, expiresAt) => {
+  const retryAfterSeconds = Math.max(
+    1,
+    Math.ceil((expiresAt - Date.now()) / 1000)
+  );
+  res.setHeader('Retry-After', String(retryAfterSeconds));
+  return res.status(429).json({
+    success: false,
+    message: 'Too many login attempts. Please wait before trying again.',
+    retryAfterMinutes: Math.ceil(retryAfterSeconds / 60),
+  });
+};
+
+export const authCooldown = (req, res, next) => {
+  const now = Date.now();
+  if (now - lastCooldownCleanup >= 60 * 1000) {
+    for (const [key, expiresAt] of authCooldowns) {
+      if (expiresAt <= now) authCooldowns.delete(key);
+    }
+    lastCooldownCleanup = now;
+  }
+
+  const expiresAt = authCooldowns.get(getClientKey(req));
+  if (expiresAt && expiresAt > now) {
+    return respondWithAuthCooldown(res, expiresAt);
+  }
+
+  return next();
+};
 
 /**
- * General Auth Limiter (Login, Refresh Token)
- * Limits each IP to 10 requests per 15-minute window
+ * Limits each IP to 10 login attempts per 15 minutes, followed by a 30-minute cooldown.
  */
 export const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 10, // Max 10 attempts per window
+  windowMs: AUTH_WINDOW_MS,
+  max: AUTH_MAX_ATTEMPTS,
+  keyGenerator: getClientKey,
   standardHeaders: true, // Return rate limit info in `RateLimit-*` headers
   legacyHeaders: false, // Disable the `X-RateLimit-*` headers
-  message: {
-    success: false,
-    message:
-      'Too many authentication attempts from this IP. Please try again after 15 minutes.',
-    retryAfterMinutes: 15,
+  handler: (req, res) => {
+    const expiresAt = Date.now() + AUTH_COOLDOWN_MS;
+    authCooldowns.set(getClientKey(req), expiresAt);
+    const ipAddress = req.ip || req.socket?.remoteAddress || 'unknown';
+    void SecurityAlert.create({
+      title: 'Repeated login attempts detected',
+      category: 'Authentication Abuse',
+      severity: 'High',
+      score: null,
+      description: `More than ${AUTH_MAX_ATTEMPTS} login attempts came from this IP within 15 minutes. A 30-minute cooldown was applied.`,
+      target: '/api/auth/login',
+      ipAddress,
+      location: 'Unknown',
+      recommendedAction:
+        'Review the login activity and block the IP if the attempts are malicious.',
+      status: 'Active Threat',
+      detectedAt: new Date().toISOString(),
+    }).catch((error) => {
+      console.error(
+        'Failed to save login rate-limit security alert:',
+        error.message
+      );
+    });
+    return respondWithAuthCooldown(res, expiresAt);
   },
 });
 
@@ -68,6 +129,7 @@ export const globalLimiter = rateLimit({
 });
 
 export default {
+  authCooldown,
   authLimiter,
   registerLimiter,
   passwordResetLimiter,

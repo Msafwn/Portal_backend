@@ -8,10 +8,10 @@ import LoginHistory from '../models/LoginHistory.js';
 import { ApiError } from '../utils/ApiError.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import { emitSessionRevokedToUser } from '../socket.js';
 
 /**
- * Helper: Dynamically compute profile completion and AI metrics
- * based on candidate's filled sections in the User document.
+ * Compute profile completion and profile section counts from saved candidate data.
  */
 export const computeCandidateStats = (user) => {
   let score = 20; // baseline for account registration
@@ -27,20 +27,12 @@ export const computeCandidateStats = (user) => {
 
   const profileCompletion = Math.min(100, Math.max(20, score));
 
-  // Dynamic AI Match Index based on skills & education strength
   const skillsCount = user.skills?.length || 0;
   const eduCount = user.education?.length || 0;
   const expCount = user.experience?.length || 0;
 
-  let matchIndex = 70;
-  matchIndex += Math.min(15, skillsCount * 3);
-  matchIndex += Math.min(8, eduCount * 4);
-  matchIndex += Math.min(7, expCount * 3.5);
-  matchIndex = Math.min(98, Math.round(matchIndex));
-
   return {
     profileCompletion,
-    matchIndex,
     skillsCount,
     educationCount: eduCount,
     experienceCount: expCount,
@@ -247,9 +239,9 @@ export const addEducation = asyncHandler(async (req, res) => {
     degree: degree.trim(),
     institute: institute.trim(),
     field: field?.trim() || user.department,
-    cgpa: cgpa?.trim() || '3.70 / 4.0',
-    gradeOrCgpa: cgpa?.trim() || '3.70 / 4.0',
-    graduationYear: graduationYear ? String(graduationYear).trim() : '2026',
+    cgpa: cgpa?.trim() || '',
+    gradeOrCgpa: cgpa?.trim() || '',
+    graduationYear: graduationYear ? String(graduationYear).trim() : '',
     endYear: graduationYear ? Number(graduationYear) : undefined,
     status: status || 'Completed',
   });
@@ -611,10 +603,101 @@ const getRoleLabel = (role = '') => {
       return 'System Administrator';
     case 'super_admin':
       return 'Super Administrator';
+    case 'sub_admin':
+      return 'Sub-administrator';
     default:
       return 'Candidate';
   }
 };
+
+export const getSubAdminsAdmin = asyncHandler(async (req, res) => {
+  const subAdmins = await User.find({ role: 'sub_admin' })
+    .select('name email status createdAt')
+    .sort({ createdAt: -1 });
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, subAdmins, 'Sub-admin accounts fetched successfully'));
+});
+
+export const createSubAdminAdmin = asyncHandler(async (req, res) => {
+  const { name, email, password } = req.body;
+
+  if (
+    typeof name !== 'string' ||
+    !name.trim() ||
+    typeof email !== 'string' ||
+    typeof password !== 'string'
+  ) {
+    throw new ApiError(400, 'Name, email, and password are required');
+  }
+  if (password.length < 8) {
+    throw new ApiError(400, 'Password must be at least 8 characters long');
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!/^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})+$/.test(normalizedEmail)) {
+    throw new ApiError(400, 'A valid email address is required');
+  }
+
+  if (await User.exists({ email: normalizedEmail })) {
+    throw new ApiError(409, 'A user with this email address already exists');
+  }
+
+  let subAdmin;
+  try {
+    subAdmin = await User.create({
+      name: name.trim(),
+      email: normalizedEmail,
+      password,
+      role: 'sub_admin',
+      status: 'active',
+    });
+  } catch (error) {
+    if (error?.code === 11000) {
+      throw new ApiError(409, 'A user with this email address already exists');
+    }
+    throw error;
+  }
+
+  const safeSubAdmin = await User.findById(subAdmin._id).select(
+    'name email status createdAt'
+  );
+  return res
+    .status(201)
+    .json(new ApiResponse(201, safeSubAdmin, 'Sub-admin account created successfully'));
+});
+
+export const updateSubAdminStatusAdmin = asyncHandler(async (req, res) => {
+  const { status } = req.body;
+  if (!['active', 'banned'].includes(status)) {
+    throw new ApiError(400, 'Status must be active or banned');
+  }
+
+  const subAdmin = await User.findOne({
+    _id: req.params.id,
+    role: 'sub_admin',
+  });
+  if (!subAdmin) {
+    throw new ApiError(404, 'Sub-admin account not found');
+  }
+
+  subAdmin.status = status;
+  subAdmin.banReason = status === 'banned' ? 'Disabled by an administrator' : '';
+  subAdmin.tokenVersion = (subAdmin.tokenVersion || 0) + 1;
+  subAdmin.refreshToken = undefined;
+  await subAdmin.save();
+  if (status === 'banned') {
+    emitSessionRevokedToUser(subAdmin._id);
+  }
+
+  const safeSubAdmin = await User.findById(subAdmin._id).select(
+    'name email status createdAt'
+  );
+  return res
+    .status(200)
+    .json(new ApiResponse(200, safeSubAdmin, 'Sub-admin account status updated'));
+});
 
 /**
  * @route   GET /api/users/admin/all
@@ -624,11 +707,13 @@ const getRoleLabel = (role = '') => {
 export const getAllUsersAdmin = asyncHandler(async (req, res) => {
   const { search, role, status, department, page = 1, limit = 50 } = req.query;
 
-  const query = { role: { $nin: ['admin', 'super_admin'] } };
+  const query = { role: { $nin: ['admin', 'super_admin', 'sub_admin'] } };
 
   if (role && role !== 'all' && role !== 'ALL') {
     const requestedRole = role.toLowerCase();
-    if (requestedRole !== 'admin' && requestedRole !== 'super_admin') {
+    if (
+      !['admin', 'super_admin', 'sub_admin'].includes(requestedRole)
+    ) {
       query.role = requestedRole;
     }
   }
@@ -663,25 +748,32 @@ export const getAllUsersAdmin = asyncHandler(async (req, res) => {
 
   // Fetch application counts for these users in batch
   const userIds = users.map((u) => u._id);
-  const applicationCounts = await Application.aggregate([
+  const applicationStats = await Application.aggregate([
     { $match: { applicant: { $in: userIds } } },
-    { $group: { _id: '$applicant', count: { $sum: 1 } } },
+    {
+      $group: {
+        _id: '$applicant',
+        count: { $sum: 1 },
+        averageMatchScore: { $avg: '$matchPercentage' },
+      },
+    },
   ]);
 
-  const appCountMap = new Map();
-  applicationCounts.forEach((ac) => {
-    appCountMap.set(ac._id.toString(), ac.count);
+  const appStatsMap = new Map();
+  applicationStats.forEach((stats) => {
+    appStatsMap.set(stats._id.toString(), stats);
   });
 
   // Enrich user models into Candidate Roster items
   const candidates = users.map((user) => {
     const stats = computeCandidateStats(user);
-    const appCount = appCountMap.get(user._id.toString()) || 0;
+    const appStats = appStatsMap.get(user._id.toString());
+    const appCount = appStats?.count || 0;
 
     const primaryEdu =
       user.education && user.education.length > 0 ? user.education[0] : null;
-    const institutionStr = primaryEdu?.institute || 'National Higher Education';
-    const cgpaStr = primaryEdu?.gradeOrCgpa || primaryEdu?.cgpa || '3.70 / 4.0';
+    const institutionStr = primaryEdu?.institute || '';
+    const cgpaStr = primaryEdu?.gradeOrCgpa || primaryEdu?.cgpa || '';
 
     return {
       id: user._id.toString(),
@@ -693,14 +785,17 @@ export const getAllUsersAdmin = asyncHandler(async (req, res) => {
         `https://ui-avatars.com/api/?name=${encodeURIComponent(user.name)}&background=0284c7&color=fff`,
       role: user.role,
       roleLabel: getRoleLabel(user.role),
-      discipline: user.department || 'Computer Science & IT',
-      targetRole: user.headline || 'Full-Stack Software Practitioner',
+      discipline: user.department || '',
+      targetRole: user.headline || '',
       institution: institutionStr,
       cgpa: cgpaStr,
       skills: (user.skills || []).map((s) =>
         typeof s === 'string' ? s : s.name
       ),
-      matchScore: stats.matchIndex,
+      matchScore:
+        typeof appStats?.averageMatchScore === 'number'
+          ? Number(appStats.averageMatchScore.toFixed(1))
+          : null,
       profileCompletion: stats.profileCompletion,
       applicationsCount: appCount,
       status: user.status || 'active',
@@ -711,14 +806,14 @@ export const getAllUsersAdmin = asyncHandler(async (req, res) => {
             day: 'numeric',
             year: 'numeric',
           })
-        : 'Recent',
-      phone: user.phone || '+92 (300) 123-4567',
-      city: user.location || 'Islamabad, Pakistan',
+        : '',
+      phone: user.phone || '',
+      city: user.location || '',
       bio: user.bio || '',
       education: user.education || [],
       experience: user.experience || [],
       resumeUrl: user.resumeUrl || '',
-      resumeFileName: user.resumeFileName || 'Candidate_Resume.pdf',
+      resumeFileName: user.resumeFileName || '',
       links: user.links || {},
     };
   });
@@ -752,7 +847,6 @@ export const getAllUsersAdmin = asyncHandler(async (req, res) => {
             totalCandidates - activeCount - bannedCount
           ),
           totalApplications,
-          avgMatchScore: 88,
         },
         pagination: {
           total: totalUsers,
@@ -814,14 +908,21 @@ export const updateUserStatusByAdmin = asyncHandler(async (req, res) => {
   if (banReason !== undefined) updateFields.banReason = banReason;
   if (status === 'active') updateFields.banReason = '';
 
-  const updatedUser = await User.findByIdAndUpdate(
-    id,
-    { $set: updateFields },
-    { new: true }
-  ).select('-password -refreshToken');
+  const update = { $set: updateFields };
+  if (status === 'banned') {
+    update.$inc = { tokenVersion: 1 };
+    update.$unset = { refreshToken: 1 };
+  }
+
+  const updatedUser = await User.findByIdAndUpdate(id, update, {
+    new: true,
+  }).select('-password -refreshToken');
 
   if (!updatedUser) {
     throw new ApiError(404, 'User not found');
+  }
+  if (status === 'banned') {
+    emitSessionRevokedToUser(updatedUser._id);
   }
 
   return res
@@ -855,10 +956,19 @@ export const bulkUpdateUserStatusByAdmin = asyncHandler(async (req, res) => {
   if (banReason) updateFields.banReason = banReason;
   if (status === 'active') updateFields.banReason = '';
 
+  const update = { $set: updateFields };
+  if (status === 'banned') {
+    update.$inc = { tokenVersion: 1 };
+    update.$unset = { refreshToken: 1 };
+  }
+
   const result = await User.updateMany(
     { _id: { $in: ids } },
-    { $set: updateFields }
+    update
   );
+  if (status === 'banned') {
+    ids.forEach(emitSessionRevokedToUser);
+  }
 
   return res
     .status(200)
@@ -873,7 +983,7 @@ export const bulkUpdateUserStatusByAdmin = asyncHandler(async (req, res) => {
 
 /**
  * @route   POST /api/users/admin/:id/ai-evaluate
- * @desc    Trigger Real-time Python Microservice ATS & NLP analysis on candidate
+ * @desc    Request Python profile evaluation for a candidate
  * @access  Private (Admin)
  */
 export const evaluateCandidateAiByAdmin = asyncHandler(async (req, res) => {
@@ -893,41 +1003,35 @@ export const evaluateCandidateAiByAdmin = asyncHandler(async (req, res) => {
         name: user.name,
         headline: user.headline || '',
         bio: user.bio || '',
-        department: user.department || 'Information Technology',
-        role: user.role || 'student',
+        department: user.department || '',
+        role: user.role || '',
         skills: user.skills || [],
         education: user.education || [],
         experience: user.experience || [],
       }),
     });
 
-    if (pyRes.ok) {
-      const pyJson = await pyRes.json();
-      const aiData = pyJson?.data || pyJson;
-      return res
-        .status(200)
-        .json(
-          new ApiResponse(
-            200,
-            { candidateId: user._id, aiData },
-            'AI Candidate Evaluation completed via Python microservice'
-          )
-        );
+    if (!pyRes.ok) {
+      throw new Error(`Python AI service returned HTTP ${pyRes.status}`);
     }
-  } catch (err) {
-    console.warn('Python AI service note:', err.message);
-  }
-
-  const stats = computeCandidateStats(user);
-  return res
-    .status(200)
-    .json(
+    const pyJson = await pyRes.json();
+    const aiData = pyJson?.data || pyJson;
+    return res.status(200).json(
       new ApiResponse(
         200,
-        { candidateId: user._id, stats },
-        'Default candidate AI metrics calculated'
+        { candidateId: user._id, aiData },
+        aiData?.atsAnalysis
+          ? 'AI Candidate Evaluation completed via Python microservice'
+          : 'Profile data evaluated; job-specific ATS analysis is unavailable without a target job'
       )
     );
+  } catch (err) {
+    console.warn('Python AI service note:', err.message);
+    throw new ApiError(
+      503,
+      'AI candidate evaluation is currently unavailable; no fallback score was generated.'
+    );
+  }
 });
 
 /**
@@ -963,241 +1067,15 @@ export const deleteUserByAdmin = asyncHandler(async (req, res) => {
 // ADMIN EMPLOYER & CORPORATE VERIFICATION CONTROLLERS
 // =======================================================
 
-const DEFAULT_ENTERPRISES = [
-  {
-    name: 'Ali Raza Khan',
-    email: 'ali.raza@systemsltd.com',
-    password: 'password123',
-    role: 'employer',
-    phone: '+92 42 111 797 836',
-    location: 'Lahore, Punjab',
-    headline: 'Head of Talent Acquisition',
-    bio: 'Premier global technology consulting firm providing enterprise digital transformation and cloud modernization services.',
-    companyProfile: {
-      companyName: 'Systems Limited',
-      industry: 'Computer Science & IT',
-      logo: 'https://images.unsplash.com/photo-1549923746-c502d488b3ea?w=120',
-      website: 'https://www.systemsltd.com',
-      description:
-        'Premier global technology consulting firm providing enterprise digital transformation and cloud modernization services.',
-      companySize: '1000+ Employees',
-      tagline: 'Leading Digital Transformation in Pakistan & Global Markets',
-      logoInitials: 'SL',
-      ntnNumber: 'NTN-0814920-3',
-      secpRegNumber: 'SECP-0019284',
-      headquarters: 'Lahore, Punjab',
-      verificationStatus: 'verified',
-      verifiedDate: 'Jan 10, 2026',
-      submittedDate: 'Jan 05, 2026',
-      rejectionReason: '',
-      documents: [
-        {
-          name: 'SECP Certificate of Incorporation',
-          verified: true,
-          fileUrl: '',
-        },
-        {
-          name: 'FBR NTN Active Taxpayer Profile',
-          verified: true,
-          fileUrl: '',
-        },
-        {
-          name: 'Corporate Domain Verification (systemsltd.com)',
-          verified: true,
-          fileUrl: '',
-        },
-      ],
-    },
-  },
-  {
-    name: 'Dr. Mansoor Ahmed',
-    email: 'hr.medical@shifa.com.pk',
-    password: 'password123',
-    role: 'employer',
-    phone: '+92 51 846 3000',
-    location: 'Islamabad, ICT',
-    headline: 'Director Medical Staffing',
-    bio: 'JCI-accredited tertiary care medical healthcare system delivering compassionate patient care, surgical residencies, and clinical research.',
-    companyProfile: {
-      companyName: 'Shifa International Hospitals Ltd',
-      industry: 'Medical & Healthcare',
-      logo: 'https://images.unsplash.com/photo-1519494026892-80bbd2d6fd0d?w=120',
-      website: 'https://www.shifa.com.pk',
-      description:
-        'JCI-accredited tertiary care medical healthcare system delivering compassionate patient care, surgical residencies, and clinical research.',
-      companySize: '500-1000 Employees',
-      tagline: 'Compassion, Quality & Medical Excellence',
-      logoInitials: 'SIH',
-      ntnNumber: 'NTN-1483921-9',
-      secpRegNumber: 'SECP-0048192',
-      headquarters: 'Islamabad, ICT',
-      verificationStatus: 'verified',
-      verifiedDate: 'Feb 02, 2026',
-      submittedDate: 'Jan 28, 2026',
-      rejectionReason: '',
-      documents: [
-        {
-          name: 'PMDC / PMC Hospital Accreditation',
-          verified: true,
-          fileUrl: '',
-        },
-        { name: 'SECP Registration Certificate', verified: true, fileUrl: '' },
-        { name: 'FBR Tax Compliance Certificate', verified: true, fileUrl: '' },
-      ],
-    },
-  },
-  {
-    name: 'Engr. Khurram Shah',
-    email: 'khurram.shah@descon.com',
-    password: 'password123',
-    role: 'employer',
-    phone: '+92 42 3592 1000',
-    location: 'Lahore, Punjab',
-    headline: 'Corporate HR Manager',
-    bio: 'Leading industrial conglomerate with operations in engineering, industrial manufacturing, and mega infrastructure projects.',
-    companyProfile: {
-      companyName: 'Descon Engineering Limited',
-      industry: 'Engineering & Construction',
-      logo: 'https://images.unsplash.com/photo-1504307651254-35680f356dfd?w=120',
-      website: 'https://www.descon.com',
-      description:
-        'Leading industrial conglomerate with operations in engineering, industrial manufacturing, and mega infrastructure projects.',
-      companySize: '1000+ Employees',
-      tagline: 'Engineering Excellence Across Asia & the Middle East',
-      logoInitials: 'DEL',
-      ntnNumber: 'NTN-0710384-2',
-      secpRegNumber: 'SECP-0038102',
-      headquarters: 'Lahore, Punjab',
-      verificationStatus: 'pending',
-      verifiedDate: '',
-      submittedDate: 'Apr 04, 2026',
-      rejectionReason: '',
-      documents: [
-        {
-          name: 'Pakistan Engineering Council (PEC) License',
-          verified: true,
-          fileUrl: '',
-        },
-        { name: 'FBR Active Tax Certificate', verified: true, fileUrl: '' },
-        {
-          name: 'Corporate Board Resolution Letter',
-          verified: false,
-          fileUrl: '',
-        },
-      ],
-    },
-  },
-  {
-    name: 'Mariam Siddiqui',
-    email: 'careers@hbl.com',
-    password: 'password123',
-    role: 'employer',
-    phone: '+92 21 111 111 425',
-    location: 'Karachi, Sindh',
-    headline: 'VP Talent Strategy & Recruitment',
-    bio: 'Pakistan’s largest commercial banking network fostering technological innovation in retail, Islamic, and investment banking.',
-    companyProfile: {
-      companyName: 'Habib Bank Limited (HBL)',
-      industry: 'Business & Finance',
-      logo: 'https://images.unsplash.com/photo-1526304640581-d334cdbbf45e?w=120',
-      website: 'https://www.hbl.com',
-      description:
-        'Pakistan’s largest commercial banking network fostering technological innovation in retail, Islamic, and investment banking.',
-      companySize: '1000+ Employees',
-      tagline: 'Enabling Dreams across Pakistan and Overseas',
-      logoInitials: 'HBL',
-      ntnNumber: 'NTN-0659201-5',
-      secpRegNumber: 'SECP-0004910',
-      headquarters: 'Karachi, Sindh',
-      verificationStatus: 'verified',
-      verifiedDate: 'Jan 15, 2026',
-      submittedDate: 'Jan 02, 2026',
-      rejectionReason: '',
-      documents: [
-        {
-          name: 'State Bank of Pakistan (SBP) Banking License',
-          verified: true,
-          fileUrl: '',
-        },
-        {
-          name: 'SECP Listed Corporation Certificate',
-          verified: true,
-          fileUrl: '',
-        },
-        {
-          name: 'FBR Tier-1 Tax Compliance Profile',
-          verified: true,
-          fileUrl: '',
-        },
-      ],
-    },
-  },
-  {
-    name: 'Sarah Tariq',
-    email: 'recruiter@techlogix.com',
-    password: 'password123',
-    role: 'employer',
-    phone: '+92 42 3571 5000',
-    location: 'Lahore, Punjab',
-    headline: 'Senior Technical Recruiter',
-    bio: 'Global technology company providing software development, cloud computing architectures, and digital enablement.',
-    companyProfile: {
-      companyName: 'TechLogix Global Solutions',
-      industry: 'Computer Science & IT',
-      logo: 'https://images.unsplash.com/photo-1516321318423-f06f85e504b3?w=120',
-      website: 'https://www.techlogix.com',
-      description:
-        'Global technology company providing software development, cloud computing architectures, and digital enablement.',
-      companySize: '200-500 Employees',
-      tagline: 'Delivering High-Impact Digital Engineering',
-      logoInitials: 'TGS',
-      ntnNumber: 'NTN-1192840-7',
-      secpRegNumber: 'SECP-0027194',
-      headquarters: 'Lahore, Punjab',
-      verificationStatus: 'verified',
-      verifiedDate: 'Feb 14, 2026',
-      submittedDate: 'Feb 01, 2026',
-      rejectionReason: '',
-      documents: [
-        {
-          name: 'PSEB Registered IT Exporter Certificate',
-          verified: true,
-          fileUrl: '',
-        },
-        { name: 'FBR NTN Verified Profile', verified: true, fileUrl: '' },
-        {
-          name: 'Corporate Banking Reference Letter',
-          verified: true,
-          fileUrl: '',
-        },
-      ],
-    },
-  },
-];
-
 /**
  * @route   GET /api/users/admin/employers
  * @desc    Get all corporate employers, KYC status, and vacancies count
  * @access  Private (Admin / Super Admin)
  */
 export const getAllEmployersAdmin = asyncHandler(async (req, res) => {
-  let employers = await User.find({ role: 'employer' })
+  const employers = await User.find({ role: 'employer' })
     .select('-password -refreshToken')
     .lean();
-
-  // If no employers exist yet, bootstrap standard Pakistani enterprises
-  if (!employers || employers.length === 0) {
-    try {
-      for (const ent of DEFAULT_ENTERPRISES) {
-        await User.create(ent);
-      }
-      employers = await User.find({ role: 'employer' })
-        .select('-password -refreshToken')
-        .lean();
-    } catch (seedErr) {
-      console.warn('Employer bootstrap note:', seedErr.message);
-    }
-  }
 
   const employerIds = employers.map((e) => e._id);
 
@@ -1223,69 +1101,43 @@ export const getAllEmployersAdmin = asyncHandler(async (req, res) => {
 
   const jobCountMap = {};
   jobCounts.forEach((j) => {
-    jobCountMap[j._id.toString()] = j.activeJobs || j.totalJobs || 0;
+    jobCountMap[j._id.toString()] = j.activeJobs ?? j.totalJobs ?? 0;
   });
 
   const formattedEmployers = employers.map((emp) => {
     const cp = emp.companyProfile || {};
-    const defaultDocList = [
-      {
-        name: 'SECP Certificate of Incorporation',
-        verified: cp.verificationStatus === 'verified',
-      },
-      {
-        name: 'FBR NTN Active Taxpayer Profile',
-        verified: cp.verificationStatus === 'verified',
-      },
-      {
-        name: 'Corporate Domain Verification',
-        verified: cp.verificationStatus === 'verified',
-      },
-    ];
-
-    const activeJobs =
-      jobCountMap[emp._id.toString()] !== undefined
-        ? jobCountMap[emp._id.toString()]
-        : cp.activeJobsCount || (cp.verificationStatus === 'verified' ? 8 : 0);
+    const activeJobs = jobCountMap[emp._id.toString()] ?? 0;
 
     return {
       id: emp._id.toString(),
       _id: emp._id.toString(),
       name: cp.companyName || emp.name,
-      industry: cp.industry || emp.department || 'Computer Science & IT',
+      industry: cp.industry || emp.department || '',
       logo:
         cp.logo ||
         emp.avatar ||
         `https://ui-avatars.com/api/?name=${encodeURIComponent(cp.companyName || emp.name)}&background=0284c7&color=fff`,
       recruiterName: emp.name,
-      recruiterRole: emp.headline || 'Head of Talent Acquisition',
+      recruiterRole: emp.headline || '',
       recruiterEmail: emp.email,
-      recruiterPhone: emp.phone || '+92 42 111 797 836',
-      ntnNumber: cp.ntnNumber || 'NTN-0814920-3',
-      secpRegNumber: cp.secpRegNumber || 'SECP-0019284',
-      website: cp.website || 'https://www.systemsltd.com',
-      headquarters: cp.headquarters || emp.location || 'Lahore, Punjab',
+      recruiterPhone: emp.phone || '',
+      ntnNumber: cp.ntnNumber || '',
+      secpRegNumber: cp.secpRegNumber || '',
+      website: cp.website || '',
+      headquarters: cp.headquarters || emp.location || '',
       activeJobsCount: activeJobs,
       verificationStatus:
         cp.verificationStatus ||
-        (emp.status === 'banned' ? 'suspended' : 'verified'),
-      verifiedDate:
-        cp.verifiedDate ||
-        (cp.verificationStatus === 'verified' ? 'Jan 10, 2026' : undefined),
+        (emp.status === 'banned' ? 'suspended' : 'pending'),
+      verifiedDate: cp.verifiedDate || '',
       submittedDate:
         cp.submittedDate ||
         (emp.createdAt
           ? new Date(emp.createdAt).toLocaleDateString()
-          : 'Recent'),
+          : ''),
       rejectionReason: cp.rejectionReason || '',
-      documents:
-        Array.isArray(cp.documents) && cp.documents.length > 0
-          ? cp.documents
-          : defaultDocList,
-      description:
-        cp.description ||
-        emp.bio ||
-        'Premier corporate organization operating in Pakistan.',
+      documents: Array.isArray(cp.documents) ? cp.documents : [],
+      description: cp.description || emp.bio || '',
     };
   });
 
@@ -1394,11 +1246,16 @@ export const updateEmployerVerificationAdmin = asyncHandler(
     user.status = verificationStatus === 'suspended' ? 'banned' : 'active';
     if (verificationStatus === 'suspended') {
       user.banReason = rejectionReason || 'Corporate verification suspended';
+      user.tokenVersion = (user.tokenVersion || 0) + 1;
+      user.refreshToken = undefined;
     } else {
       user.banReason = '';
     }
 
     await user.save({ validateBeforeSave: false });
+    if (verificationStatus === 'suspended') {
+      emitSessionRevokedToUser(user._id);
+    }
 
     const updatedEmployer = await User.findById(id).select(
       '-password -refreshToken'
@@ -1455,10 +1312,19 @@ export const bulkUpdateEmployerVerificationAdmin = asyncHandler(
       updateDoc.banReason = rejectionReason || 'Batch compliance suspension';
     }
 
+    const update = { $set: updateDoc };
+    if (verificationStatus === 'suspended') {
+      update.$inc = { tokenVersion: 1 };
+      update.$unset = { refreshToken: 1 };
+    }
+
     const result = await User.updateMany(
       { _id: { $in: ids }, role: 'employer' },
-      { $set: updateDoc }
+      update
     );
+    if (verificationStatus === 'suspended') {
+      ids.forEach(emitSessionRevokedToUser);
+    }
 
     return res
       .status(200)
@@ -1521,7 +1387,7 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
     activeJobsCount,
     flaggedJobsCount,
     closedJobsCount,
-    totalApplications,
+    totalScoredApplications,
   ] = await Promise.all([
     User.countDocuments({
       role: {
@@ -1553,7 +1419,7 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
     }),
     Job.countDocuments({ moderationStatus: { $in: ['flagged', 'blocked'] } }),
     Job.countDocuments({ status: 'Closed' }),
-    Application.countDocuments({}),
+    Application.countDocuments({ matchPercentage: { $type: 'number' } }),
   ]);
 
   // Real candidate discipline aggregation
@@ -1584,6 +1450,7 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
     'Medical & Healthcare': 0,
     'Engineering & Construction': 0,
     'Business & Finance': 0,
+    Other: 0,
   };
 
   disciplineAgg.forEach((d) => {
@@ -1613,7 +1480,7 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
     ) {
       discMap['Business & Finance'] += d.count;
     } else {
-      discMap['Computer Science & IT'] += d.count;
+      discMap.Other += d.count;
     }
   });
 
@@ -1622,14 +1489,70 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
     'Medical & Healthcare',
     'Engineering & Construction',
     'Business & Finance',
+    'Other',
   ];
-  const disciplineSeries = disciplineLabels.map((lbl) => discMap[lbl] || 1);
+  const disciplineSeries = disciplineLabels.map((lbl) => discMap[lbl]);
+
+  const now = new Date();
+  const monthStarts = Array.from({ length: 6 }, (_, index) =>
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5 + index, 1))
+  );
+  const registrationRows = await User.aggregate([
+    {
+      $match: {
+        createdAt: { $gte: monthStarts[0], $lt: now },
+        $or: [
+          {
+            role: {
+              $in: [
+                'student',
+                'fresh_graduate',
+                'experienced',
+                'professional',
+                'candidate',
+              ],
+            },
+          },
+          { role: 'employer' },
+        ],
+      },
+    },
+    {
+      $group: {
+        _id: {
+          month: {
+            $dateToString: {
+              format: '%Y-%m',
+              date: '$createdAt',
+              timezone: 'UTC',
+            },
+          },
+          role: '$role',
+        },
+        count: { $sum: 1 },
+      },
+    },
+  ]);
+  const candidateRegistrationCounts = new Map();
+  const employerRegistrationCounts = new Map();
+  registrationRows.forEach((row) => {
+    const counts = row._id.role === 'employer'
+      ? employerRegistrationCounts
+      : candidateRegistrationCounts;
+    counts.set(row._id.month, row.count);
+  });
+  const registrationCategories = monthStarts.map((month) =>
+    month.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' })
+  );
+  const registrationKeys = monthStarts.map((month) =>
+    month.toISOString().slice(0, 7)
+  );
 
   const appMatchAgg = await Application.aggregate([
     {
       $group: {
         _id: null,
-        avgScore: { $avg: '$aiMatchScore' },
+        avgScore: { $avg: '$matchPercentage' },
       },
     },
   ]);
@@ -1637,7 +1560,7 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
     ? Number(appMatchAgg[0].avgScore.toFixed(1))
     : 0;
 
-  const latencyMs = Math.max(12, Date.now() - startTime);
+  const latencyMs = Date.now() - startTime;
 
   const kpis = {
     totalCandidates,
@@ -1651,31 +1574,17 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
     activeJobsCount,
     flaggedJobsCount,
     closedJobsCount,
-    totalAiMatches: totalApplications,
+    totalScoredApplications,
     avgMatchScore: realAvgMatchScore,
-    systemUptime: '99.98%',
+    systemUptime: 'Not monitored',
     apiLatencyMs: latencyMs,
   };
 
   const chartsData = {
     registrationTrends: {
-      categories: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun'],
-      candidates: [
-        Math.max(2, Math.round(totalCandidates * 0.15)),
-        Math.max(4, Math.round(totalCandidates * 0.28)),
-        Math.max(6, Math.round(totalCandidates * 0.45)),
-        Math.max(8, Math.round(totalCandidates * 0.65)),
-        Math.max(11, Math.round(totalCandidates * 0.85)),
-        totalCandidates,
-      ],
-      employers: [
-        1,
-        2,
-        Math.max(2, Math.round(totalEmployers * 0.5)),
-        Math.max(3, Math.round(totalEmployers * 0.7)),
-        Math.max(4, Math.round(totalEmployers * 0.9)),
-        totalEmployers,
-      ],
+      categories: registrationCategories,
+      candidates: registrationKeys.map((key) => candidateRegistrationCounts.get(key) || 0),
+      employers: registrationKeys.map((key) => employerRegistrationCounts.get(key) || 0),
     },
     disciplineBreakdown: {
       labels: disciplineLabels,
@@ -1696,156 +1605,6 @@ export const getAdminDashboardStats = asyncHandler(async (req, res) => {
 });
 
 /**
- * Initial standard skills taxonomy seed dataset if collection is empty
- */
-const DEFAULT_SKILLS_SEED = [
-  {
-    name: 'Python',
-    category: 'Computer Science & IT',
-    aliases: ['py', 'python3'],
-    popularity: 98,
-    weightMultiplier: 1.0,
-    demandLevel: 'High',
-  },
-  {
-    name: 'React.js',
-    category: 'Computer Science & IT',
-    aliases: ['react', 'reactjs'],
-    popularity: 95,
-    weightMultiplier: 1.0,
-    demandLevel: 'High',
-  },
-  {
-    name: 'Node.js',
-    category: 'Computer Science & IT',
-    aliases: ['nodejs', 'express'],
-    popularity: 91,
-    weightMultiplier: 1.0,
-    demandLevel: 'High',
-  },
-  {
-    name: 'FastAPI',
-    category: 'Computer Science & IT',
-    aliases: ['fastapi', 'python-api'],
-    popularity: 86,
-    weightMultiplier: 1.1,
-    demandLevel: 'High',
-  },
-  {
-    name: 'Docker',
-    category: 'Computer Science & IT',
-    aliases: ['containerization', 'docker-compose'],
-    popularity: 89,
-    weightMultiplier: 1.1,
-    demandLevel: 'High',
-  },
-  {
-    name: 'Next.js',
-    category: 'Computer Science & IT',
-    aliases: ['nextjs', 'ssr-react'],
-    popularity: 88,
-    weightMultiplier: 1.1,
-    demandLevel: 'High',
-  },
-  {
-    name: 'Flutter',
-    category: 'Computer Science & IT',
-    aliases: ['dart', 'flutter-mobile'],
-    popularity: 82,
-    weightMultiplier: 1.0,
-    demandLevel: 'Medium',
-  },
-  {
-    name: 'Kubernetes',
-    category: 'Computer Science & IT',
-    aliases: ['k8s', 'cloud-orchestration'],
-    popularity: 78,
-    weightMultiplier: 1.2,
-    demandLevel: 'High',
-  },
-  {
-    name: 'PyTorch',
-    category: 'Emerging AI & Data',
-    aliases: ['torch', 'deep-learning'],
-    popularity: 94,
-    weightMultiplier: 1.2,
-    demandLevel: 'High',
-  },
-  {
-    name: 'Vector Embeddings',
-    category: 'Emerging AI & Data',
-    aliases: ['chroma', 'pinecone', 'pgvector'],
-    popularity: 92,
-    weightMultiplier: 1.3,
-    demandLevel: 'High',
-  },
-  {
-    name: 'Hugging Face Transformers',
-    category: 'Emerging AI & Data',
-    aliases: ['huggingface', 'bert', 'llm'],
-    popularity: 90,
-    weightMultiplier: 1.3,
-    demandLevel: 'High',
-  },
-  {
-    name: 'LangChain & RAG',
-    category: 'Emerging AI & Data',
-    aliases: ['rag', 'retrieval-augmented'],
-    popularity: 89,
-    weightMultiplier: 1.25,
-    demandLevel: 'High',
-  },
-  {
-    name: 'Emergency Triage',
-    category: 'Medical & Healthcare',
-    aliases: ['triage', 'er-assessment'],
-    popularity: 93,
-    weightMultiplier: 1.0,
-    demandLevel: 'High',
-  },
-  {
-    name: 'Critical Care (ICU)',
-    category: 'Medical & Healthcare',
-    aliases: ['icu', 'ventilator-management'],
-    popularity: 91,
-    weightMultiplier: 1.15,
-    demandLevel: 'High',
-  },
-  {
-    name: 'ETABS Modeling',
-    category: 'Engineering & Construction',
-    aliases: ['etabs', 'frame-analysis'],
-    popularity: 95,
-    weightMultiplier: 1.1,
-    demandLevel: 'High',
-  },
-  {
-    name: 'AutoCAD Civil 3D',
-    category: 'Engineering & Construction',
-    aliases: ['autocad', 'civil3d'],
-    popularity: 92,
-    weightMultiplier: 1.05,
-    demandLevel: 'High',
-  },
-  {
-    name: 'Financial Modeling & DCF',
-    category: 'Business & Finance',
-    aliases: ['dcf', 'valuation'],
-    popularity: 95,
-    weightMultiplier: 1.1,
-    demandLevel: 'High',
-  },
-  {
-    name: 'IFRS Compliance',
-    category: 'Business & Finance',
-    aliases: ['ifrs', 'gaap-audit'],
-    popularity: 90,
-    weightMultiplier: 1.15,
-    demandLevel: 'High',
-  },
-];
-
-/**
  * @route   GET /api/users/admin/skills
  * @desc    Get all skills from taxonomy
  * @access  Private (Admin / Super Admin)
@@ -1858,9 +1617,9 @@ export const getAllSkillsAdmin = asyncHandler(async (req, res) => {
     name: s.name,
     category: s.category,
     aliases: s.aliases || [],
-    popularity: s.popularity || 85,
-    weightMultiplier: s.weightMultiplier || 1.0,
-    demandLevel: s.demandLevel || 'High',
+    popularity: s.popularity,
+    weightMultiplier: s.weightMultiplier,
+    demandLevel: s.demandLevel,
   }));
 
   return res
@@ -1903,9 +1662,15 @@ export const createSkillAdmin = asyncHandler(async (req, res) => {
     name: cleanName,
     category: category || 'Computer Science & IT',
     aliases: parsedAliases,
-    weightMultiplier: parseFloat(weightMultiplier) || 1.0,
-    demandLevel: demandLevel || 'High',
-    popularity: parseInt(popularity, 10) || 85,
+    weightMultiplier:
+      weightMultiplier === undefined || weightMultiplier === ''
+        ? undefined
+        : parseFloat(weightMultiplier),
+    demandLevel: demandLevel || undefined,
+    popularity:
+      popularity === undefined || popularity === ''
+        ? undefined
+        : parseInt(popularity, 10),
   });
 
   return res.status(201).json(
@@ -1951,194 +1716,11 @@ export const deleteSkillAdmin = asyncHandler(async (req, res) => {
 });
 
 /**
- * Initial baseline seed for forensic audit log if collection is empty
- */
-const DEFAULT_AUDIT_LOG_SEED = [
-  {
-    action: 'AI Algorithm Weights Calibrated',
-    category: 'System Config',
-    detail:
-      'Algorithm weights re-balanced: Skill (50%), Experience (30%), Education (20%)',
-    type: 'info',
-    severity: 'info',
-    actor: 'System Administrator (Super Admin)',
-    actorRole: 'admin',
-    ipAddress: '192.168.1.10',
-    location: 'Islamabad, PK',
-    device: 'Admin Console (Chrome / Windows)',
-    status: 'Success',
-  },
-  {
-    action: 'Corporate KYC Authenticated',
-    category: 'Employer Verification',
-    detail: 'Verified SECP registration & NTN compliance for Systems Limited',
-    type: 'success',
-    severity: 'success',
-    actor: 'System Administrator (Super Admin)',
-    actorRole: 'admin',
-    ipAddress: '192.168.1.10',
-    location: 'Islamabad, PK',
-    device: 'Admin Console (Chrome / Windows)',
-    status: 'Verified',
-  },
-  {
-    action: 'Fraudulent Vacancy Blocked',
-    category: 'Job Moderation',
-    detail:
-      'Detected & blocked suspicious vacancy "Data Typing Home Job" with 88% scam risk score',
-    type: 'danger',
-    severity: 'danger',
-    actor: 'Security Sentinel AI',
-    actorRole: 'system',
-    ipAddress: '103.255.4.12',
-    location: 'Karachi, PK',
-    device: 'Automated Fraud Sentinel',
-    status: 'Blocked',
-  },
-  {
-    action: 'Candidate Status Re-evaluated',
-    category: 'User Moderation',
-    detail:
-      'NLP Resume evaluation completed for Syed Hamza Ali (BSCS Arid University) with 94% match score',
-    type: 'success',
-    severity: 'success',
-    actor: 'System Administrator (Super Admin)',
-    actorRole: 'admin',
-    ipAddress: '192.168.1.10',
-    location: 'Islamabad, PK',
-    device: 'Admin Console (Chrome / Windows)',
-    status: 'Success',
-  },
-];
-
-/**
- * Initial baseline seed for security sentinel threats if collection is empty
- */
-const DEFAULT_SECURITY_ALERTS_SEED = [
-  {
-    title: 'Distributed Credential Stuffing Attempt',
-    category: 'Auth Gateway Threat',
-    severity: 'Critical',
-    score: 94,
-    description:
-      'Over 45 failed login attempts within 60 seconds targeting recruiter corporate endpoints.',
-    target: '/api/auth/login',
-    ipAddress: '185.220.101.5',
-    location: 'Frankfurt, DE (Tor Exit Node)',
-    recommendedAction:
-      'Immediate IP subnet ban & enforce mandatory captcha on /api/auth endpoints.',
-    status: 'Active Threat',
-    detectedAt: '12 mins ago',
-  },
-  {
-    title: 'Spam Vacancy Injection Pattern',
-    category: 'Job Compliance Sentinel',
-    severity: 'High',
-    score: 82,
-    description:
-      'Employer account attempting to post unverified external WhatsApp fee links.',
-    target: '/api/jobs (Post Job)',
-    ipAddress: '182.180.45.19',
-    location: 'Lahore, PK',
-    recommendedAction:
-      'Revoke employer posting rights and mandate SECP document verification.',
-    status: 'Active Threat',
-    detectedAt: '45 mins ago',
-  },
-  {
-    title: 'Unusual Geographical Session Migration',
-    category: 'Account Takeover Prevention',
-    severity: 'Medium',
-    score: 65,
-    description:
-      'Admin account logged in from IP location shifting 800km within 5 minutes.',
-    target: 'Admin Session (JWT)',
-    ipAddress: '119.160.118.4',
-    location: 'Karachi, PK',
-    recommendedAction:
-      'Verify active token signature and notify primary admin email.',
-    status: 'Mitigated / Resolved',
-    detectedAt: '2 hours ago',
-    resolvedAt: '1 hour ago',
-    resolutionNote: 'Verified authorized VPN tunnel usage by Super Admin',
-  },
-];
-
-/**
- * Initial baseline seed for login history if collection is empty
- */
-const DEFAULT_LOGIN_HISTORY_SEED = [
-  {
-    user: 'System Administrator',
-    email: 'admin@gmail.com',
-    role: 'admin',
-    ipAddress: '192.168.1.10',
-    device: 'Chrome • Windows 11',
-    location: 'Islamabad, PK',
-    status: 'Successful',
-    statusType: 'success',
-  },
-  {
-    user: 'Syed Hamza Ali',
-    email: 'hamza.ali@example.com',
-    role: 'student',
-    ipAddress: '39.40.12.88',
-    device: 'Chrome Mobile • Android',
-    location: 'Sahiwal, PK',
-    status: 'Successful',
-    statusType: 'success',
-  },
-  {
-    user: 'Descon HR Portal',
-    email: 'careers@descon.com',
-    role: 'employer',
-    ipAddress: '111.92.140.22',
-    device: 'Edge • Windows 10',
-    location: 'Lahore, PK',
-    status: 'Successful',
-    statusType: 'success',
-  },
-  {
-    user: 'Unknown Attacker',
-    email: 'admin@smartcareer.edu.pk',
-    role: 'unknown',
-    ipAddress: '185.220.101.5',
-    device: 'Python Requests Client',
-    location: 'Frankfurt, DE',
-    status: 'Failed (Invalid Password)',
-    statusType: 'danger',
-  },
-];
-
-/**
  * @route   GET /api/users/admin/logs
  * @desc    Fetch audit trails, authentication history & security sentinel alerts
  * @access  Private (Admin / Super Admin)
  */
 export const getAdminAuditAndSecurityLogs = asyncHandler(async (req, res) => {
-  // Ensure baseline seeds if collections are empty
-  const [auditCount, alertCount, loginCount] = await Promise.all([
-    AuditLog.countDocuments(),
-    SecurityAlert.countDocuments(),
-    LoginHistory.countDocuments(),
-  ]);
-
-  if (auditCount === 0) {
-    try {
-      await AuditLog.insertMany(DEFAULT_AUDIT_LOG_SEED);
-    } catch {}
-  }
-  if (alertCount === 0) {
-    try {
-      await SecurityAlert.insertMany(DEFAULT_SECURITY_ALERTS_SEED);
-    } catch {}
-  }
-  if (loginCount === 0) {
-    try {
-      await LoginHistory.insertMany(DEFAULT_LOGIN_HISTORY_SEED);
-    } catch {}
-  }
-
   const [rawAudit, rawAlerts, rawLogins] = await Promise.all([
     AuditLog.find().sort({ createdAt: -1 }).limit(50),
     SecurityAlert.find().sort({ createdAt: -1 }).limit(30),
@@ -2156,15 +1738,15 @@ export const getAdminAuditAndSecurityLogs = asyncHandler(async (req, res) => {
           dateStyle: 'medium',
           timeStyle: 'short',
         })
-      : 'Recently',
+      : '',
     type: a.type || 'info',
     severity: a.severity || 'info',
-    actor: a.actor || 'System Administrator',
-    actorRole: a.actorRole || 'admin',
-    ipAddress: a.ipAddress || '127.0.0.1',
-    location: a.location || 'Islamabad, PK',
-    device: a.device || 'Admin Console',
-    status: a.status || 'Success',
+    actor: a.actor || '',
+    actorRole: a.actorRole || '',
+    ipAddress: a.ipAddress || '',
+    location: a.location || '',
+    device: a.device || '',
+    status: a.status || '',
   }));
 
   const securityAlerts = rawAlerts.map((s) => ({
@@ -2196,7 +1778,7 @@ export const getAdminAuditAndSecurityLogs = asyncHandler(async (req, res) => {
           dateStyle: 'medium',
           timeStyle: 'short',
         })
-      : 'Recently',
+      : '',
     ipAddress: l.ipAddress,
     device: l.device,
     location: l.location,
@@ -2206,11 +1788,11 @@ export const getAdminAuditAndSecurityLogs = asyncHandler(async (req, res) => {
 
   const totalLogs = auditLog.length;
   const activeAlerts = securityAlerts.filter((a) =>
-    a.status.toLowerCase().includes('active')
+    (a.status || '').toLowerCase().includes('active')
   ).length;
   const totalLogins = loginHistory.length;
   const failedLogins = loginHistory.filter((l) =>
-    l.status.toLowerCase().includes('failed')
+    (l.status || '').toLowerCase().includes('failed')
   ).length;
 
   return res.status(200).json(
@@ -2225,7 +1807,6 @@ export const getAdminAuditAndSecurityLogs = asyncHandler(async (req, res) => {
           activeAlerts,
           totalLogins,
           failedLogins,
-          complianceRating: '99.8%',
         },
       },
       'Forensic audit logs, authentication sessions, and security alerts retrieved successfully'
@@ -2260,11 +1841,11 @@ export const resolveSecurityAlertAdmin = asyncHandler(async (req, res) => {
     detail: `Resolved security incident: "${alert.title}" (Note: ${resolutionNote})`,
     type: 'success',
     severity: 'success',
-    actor: `${req.user?.name || 'System Administrator'} (Super Admin)`,
+    actor: req.user?.name || '',
     actorRole: 'admin',
-    ipAddress: req.ip || '127.0.0.1',
-    location: 'Islamabad, PK',
-    device: 'Admin Console',
+    ipAddress: req.ip || '',
+    location: '',
+    device: req.get('user-agent') || '',
     status: 'Mitigated',
   });
 
@@ -2310,11 +1891,11 @@ export const blockIpAddressAdmin = asyncHandler(async (req, res) => {
     detail: `Quarantined malicious IP ${ipAddress} following suspicious intrusion activity.`,
     type: 'danger',
     severity: 'danger',
-    actor: `${req.user?.name || 'System Administrator'} (Super Admin)`,
+    actor: req.user?.name || '',
     actorRole: 'admin',
-    ipAddress: req.ip || '127.0.0.1',
-    location: 'Islamabad, PK',
-    device: 'Admin Security Firewall',
+    ipAddress: req.ip || '',
+    location: '',
+    device: req.get('user-agent') || '',
     status: 'Quarantined',
   });
 

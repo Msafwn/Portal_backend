@@ -105,9 +105,22 @@ export const applyToJob = asyncHandler(async (req, res) => {
 
   if (existingApp) {
     if (existingApp.status === 'Withdrawn') {
+      const applicant = await User.findById(req.user.id).select(
+        '+resumeCloudinaryPublicId'
+      );
+      const currentResumeUrl = resumeUrl || applicant?.resumeUrl || '';
+      const usesStoredResume = currentResumeUrl === applicant?.resumeUrl;
+
       // Re-activate previously withdrawn application
       existingApp.status = 'Pending';
       existingApp.coverNote = coverNote || existingApp.coverNote;
+      existingApp.resumeUrl = currentResumeUrl;
+      existingApp.resumeFileName = usesStoredResume
+        ? applicant?.resumeFileName || ''
+        : '';
+      existingApp.resumeCloudinaryPublicId = usesStoredResume
+        ? applicant?.resumeCloudinaryPublicId || ''
+        : '';
       existingApp.appliedAt = new Date();
       await existingApp.save();
 
@@ -131,7 +144,9 @@ export const applyToJob = asyncHandler(async (req, res) => {
   }
 
   // 3. Compute or verify match percentage
-  const user = await User.findById(req.user.id);
+  const user = await User.findById(req.user.id).select(
+    '+resumeCloudinaryPublicId'
+  );
   let matchPercentage = clientMatchPercentage;
   let matchedSkills = clientMatchedSkills;
   let missingSkills = clientMissingSkills;
@@ -160,6 +175,9 @@ export const applyToJob = asyncHandler(async (req, res) => {
       : null;
 
   // 4. Create new Application
+  const applicationResumeUrl = resumeUrl || user?.resumeUrl || '';
+  const usesStoredResume = applicationResumeUrl === user?.resumeUrl;
+
   const application = await Application.create({
     job: jobId,
     applicant: req.user.id,
@@ -167,7 +185,11 @@ export const applyToJob = asyncHandler(async (req, res) => {
     matchedSkills: Array.isArray(matchedSkills) ? matchedSkills : [],
     missingSkills: Array.isArray(missingSkills) ? missingSkills : [],
     coverNote: coverNote.trim(),
-    resumeUrl: resumeUrl || user?.resumeUrl || '',
+    resumeUrl: applicationResumeUrl,
+    resumeFileName: usesStoredResume ? user?.resumeFileName || '' : '',
+    resumeCloudinaryPublicId: usesStoredResume
+      ? user?.resumeCloudinaryPublicId || ''
+      : '',
     status: 'Pending',
     appliedAt: new Date(),
   });
@@ -421,7 +443,7 @@ export const getJobApplicants = asyncHandler(async (req, res) => {
       education: cand.education || [],
       experience: cand.experience || [],
       resumeUrl: app.resumeUrl || cand.resumeUrl || '',
-      resumeFileName: cand.resumeFileName || 'Resume.pdf',
+      resumeFileName: app.resumeFileName || cand.resumeFileName || '',
       matchScore:
         typeof app.matchPercentage === 'number' ? app.matchPercentage : null,
       matchedSkills: app.matchedSkills || [],
@@ -493,7 +515,7 @@ export const getEmployerAllApplications = asyncHandler(async (req, res) => {
   }
 
   const applications = await Application.find(query)
-    .populate('job', 'title company department status')
+    .populate('job', 'title company department status requiredSkills targetRole jobType')
     .populate(
       'applicant',
       'name email avatar headline bio phone location department skills education experience resumeUrl resumeFileName'
@@ -514,19 +536,30 @@ export const getEmployerAllApplications = asyncHandler(async (req, res) => {
   const formattedApplicants = filtered.map((app) => {
     const cand = app.applicant || {};
     const job = app.job || {};
+    const skillMatch = computeMatchScore(
+      cand.skills || [],
+      job.requiredSkills || []
+    );
     const score =
       typeof app.matchPercentage === 'number' ? app.matchPercentage : null;
-    const fallbackAvatar = `https://ui-avatars.com/api/?name=${encodeURIComponent(cand.name || 'Candidate')}&background=0D8ABC&color=fff`;
-
     const eduStr =
       cand.education && cand.education.length > 0
-        ? `${cand.education[0].degree || 'Degree'} (${cand.education[0].institute || 'University'})`
-        : cand.department || 'Graduate';
+        ? [cand.education[0].degree, cand.education[0].institute]
+            .filter(Boolean)
+            .join(' · ')
+        : '';
 
     const expStr =
       cand.experience && cand.experience.length > 0
-        ? `${cand.experience[0].title || 'Experience'} at ${cand.experience[0].company || 'Company'}`
-        : 'Fresh Graduate';
+        ? [
+            cand.experience[0].title,
+            cand.experience[0].company
+              ? `at ${cand.experience[0].company}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : '';
 
     return {
       id: app._id.toString(),
@@ -534,37 +567,55 @@ export const getEmployerAllApplications = asyncHandler(async (req, res) => {
       applicantId: cand._id?.toString(),
       name: cand.name || 'Candidate',
       email: cand.email || '',
-      phone: cand.phone || '+92 (300) 123-4567',
-      avatar: cand.avatar || fallbackAvatar,
-      headline: cand.headline || 'Professional Practitioner',
-      department: cand.department || job.department || 'Technology',
+      phone: cand.phone || '',
+      avatar: cand.avatar || '',
+      headline: cand.headline || '',
+      department: cand.department || job.department || '',
       jobId: job._id?.toString(),
-      jobTitle: job.title || 'Role',
+      jobTitle: job.title || '',
       appliedJobId: job._id?.toString(),
-      appliedJobTitle: job.title || 'Position',
-      roleTarget: job.roleTarget || job.jobType || 'Entry-Level',
-      company: job.company || 'Company',
+      appliedJobTitle: job.title || '',
+      roleTarget: job.targetRole || '',
+      company: job.company || '',
       matchScore: score,
-      scoreBreakdown:
-        score !== null
-          ? {
-              technical: Math.round(score * 0.5),
-              experience: Math.round(score * 0.3),
-              softSkills: Math.round(score * 0.2),
-            }
-          : null,
       matchedSkills: app.matchedSkills || [],
       missingSkills: app.missingSkills || [],
-      status: app.status || 'Under Review',
+      atsMatchScore: skillMatch.matchPercentage,
+      atsMatchedSkills: skillMatch.matchedSkills,
+      atsMissingSkills: skillMatch.missingSkills,
+      atsRequiredSkills: (job.requiredSkills || []).map((skill) => skill.name),
+      status: app.status || '',
       coverNote: app.coverNote || '',
       employerNotes: app.employerNotes || '',
       resumeUrl: app.resumeUrl || cand.resumeUrl || '',
+      resumeFileName: app.resumeFileName || cand.resumeFileName || '',
       education: eduStr,
+      academicCredentials: (cand.education || []).map((education) => ({
+        degree: education.degree || '',
+        institute: education.institute || '',
+        field: education.field || '',
+        graduationYear:
+          education.graduationYear ||
+          (education.endYear ? String(education.endYear) : ''),
+        cgpa: education.cgpa || education.gradeOrCgpa || '',
+        status: education.status || '',
+      })),
       experienceYears: expStr,
+      professionalExperience: (cand.experience || []).map((experience) => ({
+        type: experience.type || 'experience',
+        title: experience.title || '',
+        company: experience.company || '',
+        duration: experience.duration || '',
+        location: experience.location || '',
+        startDate: experience.startDate || null,
+        endDate: experience.endDate || null,
+        current: Boolean(experience.current),
+        description: experience.description || '',
+      })),
       appliedAt: app.appliedAt || app.createdAt,
       appliedDate: app.appliedAt
         ? new Date(app.appliedAt).toLocaleDateString()
-        : 'Recent',
+        : '',
       interview: app.interview || null,
     };
   });
@@ -940,20 +991,28 @@ export const evaluateApplicantATS = asyncHandler(async (req, res) => {
         name: candidate?.name || 'Applicant',
         headline: candidate?.headline || '',
         bio: candidate?.bio || '',
-        department:
-          candidate?.department || job?.department || 'Information Technology',
-        role: candidate?.role || 'student',
         skills: candidate?.skills || application.matchedSkills || [],
         education: candidate?.education || [],
         experience: candidate?.experience || [],
+        targetJobDescription: [
+          job?.title,
+          job?.department,
+          job?.description,
+          Array.isArray(job?.requiredSkills) && job.requiredSkills.length
+            ? `Required skills: ${job.requiredSkills.join(', ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
       }),
     });
 
     if (pyRes.ok) {
       const pyJson = await pyRes.json();
       const aiData = pyJson?.data || pyJson;
-      if (aiData?.atsScore) {
-        application.matchPercentage = aiData.atsScore;
+      const atsScore = aiData?.atsAnalysis?.overallScore;
+      if (typeof atsScore === 'number') {
+        application.matchPercentage = atsScore;
         await application.save();
       }
 
@@ -965,7 +1024,9 @@ export const evaluateApplicantATS = asyncHandler(async (req, res) => {
             aiData,
             updatedMatchScore: application.matchPercentage,
           },
-          'AI ATS Evaluation completed via Python microservice'
+          aiData?.atsAnalysis
+            ? 'AI ATS evaluation completed for this job'
+            : 'Candidate profile retrieved; job-specific ATS analysis is unavailable'
         )
       );
     }
@@ -988,30 +1049,27 @@ export const evaluateApplicantATS = asyncHandler(async (req, res) => {
 });
 
 /**
- * 10. Employer: Send Direct Interview Email to Candidate (Works with mock or DB candidates)
+ * 10. Employer: Send Direct Interview Email to Candidate
  * POST /api/applications/send-interview-email
  */
 export const sendDirectInterviewEmail = asyncHandler(async (req, res) => {
   const {
-    candidateEmail,
-    candidateName = 'Candidate',
-    jobTitle = 'Selected Position',
-    company = 'Hiring Team',
+    candidateEmail = '',
+    candidateName = '',
+    jobTitle = '',
+    company = '',
     date,
     time,
     mode = 'Google Meet (Video Call)',
-    meetingLink = 'https://meet.google.com/xyz-recruiter-session',
+    meetingLink = '',
     notes = '',
     applicationId,
   } = req.body;
 
-  const targetEmail =
-    candidateEmail || process.env.EMAIL_USER || 'safwanarshad782@gmail.com';
-
-  if (!targetEmail) {
+  if (!candidateEmail || !date || !time) {
     throw new ApiError(
       400,
-      'Candidate email is required to send interview invitation'
+      'Candidate email, interview date, and time are required'
     );
   }
 
@@ -1022,8 +1080,8 @@ export const sendDirectInterviewEmail = asyncHandler(async (req, res) => {
       if (app) {
         app.status = 'Interview Scheduled';
         app.interview = {
-          date: date || new Date().toISOString().split('T')[0],
-          time: time || '11:00 AM',
+          date,
+          time,
           mode,
           meetingLink,
           notes,
@@ -1037,12 +1095,12 @@ export const sendDirectInterviewEmail = asyncHandler(async (req, res) => {
   }
 
   const emailResult = await sendInterviewInvitationEmail({
-    to: targetEmail,
+    to: candidateEmail,
     candidateName,
     jobTitle,
     company,
-    date: date || new Date().toISOString().split('T')[0],
-    time: time || '11:00 AM',
+    date,
+    time,
     mode,
     meetingLink,
     notes,
@@ -1053,7 +1111,7 @@ export const sendDirectInterviewEmail = asyncHandler(async (req, res) => {
       200,
       {
         success: true,
-        recipient: targetEmail,
+        recipient: candidateEmail,
         candidateName,
         jobTitle,
         company,

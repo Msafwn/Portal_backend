@@ -194,7 +194,13 @@ ADMIN_PASSWORD=admin123
 # Gmail SMTP Email Notifications (Interview Invites & OTP)
 EMAIL_USER=your_email@gmail.com
 EMAIL_PASS=your_gmail_app_password
+
+# Cloudinary resume and avatar storage
+CLOUDINARY_CLOUD_NAME=your_cloudinary_cloud_name
+CLOUDINARY_API_KEY=your_cloudinary_api_key
+CLOUDINARY_API_SECRET=your_cloudinary_api_secret
 ```
+Configure these values in `Backend/.env` from the Cloudinary Console; do not put Cloudinary secrets in frontend variables. If the Cloudinary account blocks PDF delivery, enable PDF delivery in its Security settings. Resume assets are uploaded as authenticated raw files and served through the backend's application-permission check. Candidate avatars are uploaded as Cloudinary images and their secure URLs are saved to the candidate profile.
 
 ### 3. Seed Database for Viva / Demo
 Populate the database with **10 real users, 6 multi-discipline jobs, 5 real applications, audit logs, and security alerts**:

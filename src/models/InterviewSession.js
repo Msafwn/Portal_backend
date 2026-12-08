@@ -11,7 +11,7 @@ const interviewSessionSchema = new mongoose.Schema(
     role: {
       id: { type: String, default: '' },
       title: { type: String, required: true },
-      department: { type: String, default: 'it' },
+      department: { type: String, default: '' },
       departmentLabel: { type: String, default: '' },
       experienceLevel: { type: String, default: '' },
       skills: [{ type: String }],
@@ -22,7 +22,7 @@ const interviewSessionSchema = new mongoose.Schema(
         id: { type: String },
         question: { type: String },
         type: { type: String, default: 'Technical' },
-        difficulty: { type: String, default: 'Intermediate' },
+        difficulty: { type: String },
         department: { type: String },
         expectedKeywords: [{ type: String }],
       },
